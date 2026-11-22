@@ -194,26 +194,20 @@ impl NodeRenderState {
         Self::append_clip(clip_bounds, (bounds, corners, transform))
     }
 
-    /// Calculates the clip bounds for shadow rendering of a given shape.
+    /// Appends the clip for the child silhouettes in `element`'s drop shadow
+    /// to `clip_bounds`, the clips of `element`'s ancestors. Like
+    /// [`Self::append_child_clip`], it takes a bare [`ClipStack`], so callers
+    /// need no [`NodeRenderState`].
     ///
-    /// This function determines the clipping region that should be applied when rendering a
-    /// shadow for a shape element. For frames, it uses the shadow bounds to clip nested
-    /// shadows. For groups, it returns the existing clip bounds since groups should not
-    /// constrain nested shadows based on their selection rectangle bounds.
-    ///
-    /// # Parameters
-    ///
-    /// * `element` - The shape element for which to calculate shadow clip bounds
-    /// * `shadow` - The shadow configuration containing blur, offset, and other properties
-    pub fn get_nested_shadow_clip_bounds(
-        &self,
+    /// For a frame, the clip is its selrect moved by the shadow offset and
+    /// shrunk by the blur, so the children's part of the shadow stops where
+    /// the frame's own shadow does. A group returns the stack untouched:
+    /// groups should not constrain nested shadows to their selrect.
+    fn append_nested_shadow_clip(
         element: &Shape,
+        clip_bounds: Option<ClipStack>,
         shadow: &Shadow,
     ) -> Option<ClipStack> {
-        if self.id.is_nil() {
-            return self.clip_bounds.clone();
-        }
-
         // Assert that the shape is either a Frame or Group
         assert!(
             matches!(element.shape_type, Type::Frame(_) | Type::Group(_)),
@@ -245,9 +239,9 @@ impl NodeRenderState {
                     _ => None,
                 };
 
-                Self::append_clip(self.clip_bounds.clone(), (bounds, corners, transform))
+                Self::append_clip(clip_bounds, (bounds, corners, transform))
             }
-            _ => self.clip_bounds.clone(),
+            _ => clip_bounds,
         }
     }
 }
@@ -3258,7 +3252,7 @@ impl RenderState {
         shadow: &Shadow,
         scale: f32,
         inherited_layer_blur: Option<Blur>,
-        node_render_state: &NodeRenderState,
+        clip_bounds: Option<ClipStack>,
         target_surface: SurfaceId,
     ) -> Result<()> {
         if matches!(element.shape_type, Type::Bool(_)) {
@@ -3280,7 +3274,7 @@ impl RenderState {
             }
 
             let nested_clip_bounds =
-                node_render_state.get_nested_shadow_clip_bounds(element, shadow);
+                NodeRenderState::append_nested_shadow_clip(element, clip_bounds.clone(), shadow);
 
             if !matches!(shadow_shape.shape_type, Type::Text(_)) {
                 self.render_drop_black_shadow(
@@ -3769,7 +3763,6 @@ impl RenderState {
         extrect: &mut Option<Rect>,
         clip_bounds: Option<ClipStack>,
         scale: f32,
-        node_render_state: &NodeRenderState,
         target_surface: SurfaceId,
     ) -> Result<bool> {
         // Avoid a blank DropShadows→Current blit + clear when nothing will paint
@@ -3838,7 +3831,7 @@ impl RenderState {
                         shadow,
                         scale,
                         inherited_layer_blur,
-                        node_render_state,
+                        clip_bounds.clone(),
                         target_surface,
                     )?;
                 }
@@ -4159,7 +4152,6 @@ impl RenderState {
                         &mut extrect,
                         clip_bounds.clone(),
                         scale,
-                        &node_render_state,
                         target_surface,
                     )?
                 {
@@ -4192,7 +4184,6 @@ impl RenderState {
                         &mut extrect,
                         clip_bounds.clone(),
                         scale,
-                        &node_render_state,
                         target_surface,
                     )?
                 {
