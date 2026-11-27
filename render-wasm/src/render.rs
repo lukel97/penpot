@@ -82,6 +82,33 @@ pub struct NodeRenderState {
     flattened: bool,
 }
 
+#[derive(Clone)]
+pub enum DisplayListItem {
+    Shape {
+        id: Uuid,
+    },
+    Open {
+        id: Uuid,
+    },
+    Close,
+    SaveClip(Uuid),
+    SaveLayer {
+        alpha: f32,
+        blend: skia::BlendMode,
+        filter: Option<skia::ImageFilter>,
+    },
+    Restore,
+    DropShadow {
+        id: Uuid,
+    },
+    BackgroundBlur {
+        id: Uuid,
+    },
+    Stroke {
+        id: Uuid,
+    },
+}
+
 /// The parts of a drop-shadow silhouette walk that stay the same at every
 /// level. Only the clip stack changes as the walk descends.
 #[derive(Clone, Copy)]
@@ -417,6 +444,8 @@ pub(crate) struct RenderState {
     pub background_color: skia::Color,
     // Stack of nodes pending to be rendered.
     pending_nodes: Vec<NodeRenderState>,
+    displaylist: Vec<DisplayListItem>,
+    cur_displaylistitem: usize,
     pub current_tile: Option<tiles::Tile>,
     pub render_area: Rect,
     // render_area expanded by surface margins — used for visibility checks so that
@@ -653,6 +682,8 @@ impl RenderState {
             cached_viewbox: Viewbox::new(0., 0.),
             background_color: skia::Color::TRANSPARENT,
             pending_nodes: vec![],
+            displaylist: vec![],
+            cur_displaylistitem: 0,
             current_tile: None,
             render_area: Rect::new_empty(),
             render_area_with_margins: Rect::new_empty(),
@@ -2570,6 +2601,13 @@ impl RenderState {
 
         self.draw_shape_surface_stack_into(None, SurfaceId::Current);
 
+        // FIXME: Filter to only objects in the viewport
+        let root_ids = Self::render_root_ids(base_object, tree)?;
+        let paint_roots: Vec<Uuid> = root_ids.iter().rev().copied().collect();
+        let focus_root_ids = Self::focus_roots(tree, &self.focus_mode, &paint_roots);
+        self.displaylist = self.build_displaylist(tree, &focus_root_ids);
+        self.cur_displaylistitem = self.displaylist.len();
+
         #[allow(unused)]
         let mut frame_type = FrameType::None;
         if sync_render {
@@ -3891,6 +3929,159 @@ impl RenderState {
         Ok(true)
     }
 
+    pub fn render_displaylistitem(
+        &mut self,
+        tree: ShapesPoolRef,
+        target_surface: SurfaceId,
+        cmd: DisplayListItem,
+    ) {
+        match cmd {
+            DisplayListItem::Shape { id } => {
+                let Some(element) = tree.get(&id) else {
+                    // The shape isn't available yet (likely still streaming in from WASM).
+                    // Skip it for this pass; a subsequent render will pick it up once present.
+                    return;
+                };
+                // TODO: can we split all strokes out into their own displaylistitem? and remove stroke drawing from self.render_shape
+                // For frames without clip_content, inner strokes must render after children in
+                // render_shape_exit so children don't paint over them. Strip them here.
+                let element_for_inline: Cow<Shape> = if matches!(element.shape_type, Type::Frame(_))
+                    && !element.clip_content
+                    && element.has_inner_stroke()
+                {
+                    let is_open = element.is_open();
+                    let mut modified = element.clone();
+                    modified
+                        .strokes
+                        .retain(|s| s.render_kind(is_open) != StrokeKind::Inner);
+                    Cow::Owned(modified)
+                } else {
+                    Cow::Borrowed(element)
+                };
+
+                let text_layout_cache_rotation_only = self.options.is_interactive_transform()
+                    && text_layout_cache_rotation_only(tree, element);
+
+                self.render_shape(
+                    &element_for_inline,
+                    None,
+                    SurfaceId::Fills,
+                    SurfaceId::Strokes,
+                    SurfaceId::InnerShadows,
+                    SurfaceId::TextDropShadows,
+                    true,
+                    None,
+                    None,
+                    None,
+                    target_surface,
+                    text_layout_cache_rotation_only,
+                );
+            }
+            DisplayListItem::Open { id } => {
+                let Some(element) = tree.get(&id) else { return };
+                if !matches!(element.shape_type, Type::Frame(_) | Type::Group(_)) {
+                    return;
+                }
+                let reach =
+                    self.group_reach.last().copied().unwrap_or(0.0) + element.children_reach();
+                self.group_reach.push(reach);
+                self.nested_fills.push(element.fills.to_vec());
+                self.nested_blurs.push(element.blur);
+                // TODO: are we misisng anything here?
+            }
+            DisplayListItem::Close => {
+                self.group_reach.pop();
+                self.nested_fills.pop();
+                self.nested_blurs.pop();
+            }
+            DisplayListItem::SaveClip(id) => {
+                let Some(board) = tree.get(&id) else { return };
+                let scale = self.get_scale();
+                // Develop shrinks a clipping board's child clip by ~1 device px when the
+                // board has an inner stroke, so clipped overflow doesn't show at the
+                // stroke's edge (render.rs ~4424).
+                let inset = board.has_inner_stroke().then_some(1.0 / scale);
+                let antialias = !self.options.is_fast_mode()
+                    && board.should_use_antialias(scale, self.options.antialias_threshold);
+
+                self.surfaces.canvas(target_surface).save();
+                if let Some(clip) = NodeRenderState::append_child_clip(board, None, None, inset) {
+                    self.clip_target_surface_to_stack(&clip, target_surface, scale, antialias);
+                }
+            }
+            DisplayListItem::SaveLayer {
+                alpha,
+                blend,
+                filter,
+            } => {
+                let mut paint = skia::Paint::default();
+                paint.set_alpha_f(alpha);
+                paint.set_blend_mode(blend);
+                if let Some(filter) = filter {
+                    paint.set_image_filter(filter);
+                }
+                let layer_rec = skia::canvas::SaveLayerRec::default().paint(&paint);
+                self.surfaces.canvas(target_surface).save_layer(&layer_rec);
+            }
+            DisplayListItem::Restore => {
+                self.surfaces.canvas(target_surface).restore();
+            }
+            DisplayListItem::DropShadow { id } => {
+                let Some(element) = tree.get(&id) else { return };
+                if let Ok(_) = self.render_element_drop_shadows_and_composite(
+                    element,
+                    tree,
+                    &mut None,
+                    /*clip_bounds*/ None,
+                    self.get_scale(),
+                    target_surface,
+                ) {
+                    self.drop_shadows_ops_warmed = true;
+                }
+            }
+            DisplayListItem::BackgroundBlur { id } => {
+                let Some(element) = tree.get(&id) else { return };
+                self.render_background_blur(element, /*clip_counds */ None, target_surface);
+            }
+            DisplayListItem::Stroke { id } => {
+                let Some(element) = tree.get(&id) else { return };
+                let mut element_strokes: Cow<Shape> = Cow::Borrowed(element);
+                element_strokes.to_mut().clear_fills();
+                element_strokes.to_mut().clear_shadows();
+                element_strokes.to_mut().clip_content = false;
+
+                // For non-clipped frames, non-inner strokes were already rendered inline.
+                if !element.clip() {
+                    let is_open = element.is_open();
+                    element_strokes
+                        .to_mut()
+                        .strokes
+                        .retain(|s| s.render_kind(is_open) == StrokeKind::Inner);
+                }
+
+                // Frame blur is applied at the save_layer level - avoid double blur on the stroke paint
+                if Self::frame_clip_layer_blur(element).is_some() {
+                    element_strokes.to_mut().set_blur(None);
+                }
+                self.render_shape(
+                    &element_strokes,
+                    /*TODO clip_bounds*/ None,
+                    SurfaceId::Fills,
+                    SurfaceId::Strokes,
+                    SurfaceId::InnerShadows,
+                    SurfaceId::TextDropShadows,
+                    true,
+                    None,
+                    None,
+                    None,
+                    target_surface,
+                    false,
+                );
+            }
+        }
+    }
+
+    // TODO: Remove me once everything is migrated over to displaylist
     pub fn render_shape_tree_partial_uncached(
         &mut self,
         tree: ShapesPoolRef,
@@ -4327,6 +4518,159 @@ impl RenderState {
         Ok((is_empty, false))
     }
 
+    fn build_displaylist(&self, tree: ShapesPoolRef, root_ids: &Vec<Uuid>) -> Vec<DisplayListItem> {
+        let mut cmds: Vec<DisplayListItem> = vec![];
+
+        fn visit(
+            state: &RenderState,
+            tree: ShapesPoolRef,
+            cmds: &mut Vec<DisplayListItem>,
+            id: Uuid,
+        ) {
+            let shape = tree.get(&id).unwrap();
+
+            if matches!(shape.shape_type, Type::Frame(_) | Type::Group(_)) {
+                cmds.push(DisplayListItem::Open { id });
+            }
+
+            // TODO: Untie displaylist from state.get_scale() and move commands to document space. so zooming only requires rerasterisation
+            let draw_shadows = !state.should_skip_drop_shadows()
+                && !matches!(shape.shape_type, Type::Text(_))
+                && !shape.is_masked_group()
+                && shape.drop_shadows_visible().any(|s| {
+                    s.is_perceptible_at_scale_for(state.get_scale(), shape.is_recursive())
+                });
+
+            if draw_shadows && RenderState::frame_clip_layer_blur(shape).is_some() {
+                cmds.push(DisplayListItem::DropShadow { id });
+            }
+            if shape.visible_background_blur().is_some() {
+                cmds.push(DisplayListItem::BackgroundBlur { id });
+            }
+            if draw_shadows && RenderState::frame_clip_layer_blur(shape).is_none() {
+                cmds.push(DisplayListItem::DropShadow { id });
+            }
+
+            if shape.is_masked_group() {
+                cmds.push(DisplayListItem::SaveLayer {
+                    alpha: 1.,
+                    blend: skia::BlendMode::SrcOver,
+                    filter: shape.masked_group_layer_filter(
+                        state.get_scale(),
+                        state.should_skip_drop_shadows(),
+                        state.options.is_fast_mode(),
+                    ),
+                });
+            }
+
+            if shape.needs_layer() {
+                let mut filter: Option<skia::ImageFilter> = None;
+                // Skip frame-level blur in fast mode (pan/zoom).
+                if !state.options.is_fast_mode() {
+                    if let Some(frame_blur) = RenderState::frame_clip_layer_blur(shape) {
+                        let scale = state.get_scale();
+                        let sigma = radius_to_sigma(frame_blur.value * scale);
+                        if let Some(f) = skia::image_filters::blur((sigma, sigma), None, None, None)
+                        {
+                            filter = Some(f);
+                        }
+                    }
+                }
+                cmds.push(DisplayListItem::SaveLayer {
+                    alpha: shape.opacity,
+                    blend: shape.blend_mode().into(),
+                    filter: filter,
+                });
+            }
+
+            cmds.push(DisplayListItem::Shape { id });
+
+            if matches!(shape.shape_type, Type::Frame(_) | Type::Group(_)) {
+                if shape.clip() {
+                    cmds.push(DisplayListItem::SaveClip(id));
+                }
+                for child in children_paint_order(tree, shape) {
+                    visit(state, tree, cmds, child);
+                }
+                if let Some(mask_id) = shape.mask_id() {
+                    cmds.push(DisplayListItem::SaveLayer {
+                        alpha: 1.0,
+                        blend: skia::BlendMode::DstIn,
+                        filter: None,
+                    });
+                    visit(state, tree, cmds, mask_id);
+                    cmds.push(DisplayListItem::Restore);
+                }
+
+                if shape.clip() {
+                    cmds.push(DisplayListItem::Restore);
+                }
+
+                if shape.clip()
+                    || (matches!(shape.shape_type, Type::Frame(_)) && shape.has_inner_stroke())
+                {
+                    cmds.push(DisplayListItem::Stroke { id });
+                }
+            }
+
+            if shape.needs_layer() {
+                cmds.push(DisplayListItem::Restore);
+            }
+
+            if shape.is_masked_group() {
+                cmds.push(DisplayListItem::Restore);
+            }
+
+            if matches!(shape.shape_type, Type::Frame(_) | Type::Group(_)) {
+                cmds.push(DisplayListItem::Close);
+            }
+        }
+
+        for &root_id in root_ids {
+            visit(self, tree, &mut cmds, root_id);
+        }
+        return cmds;
+    }
+
+    /// The focused shapes in paint order, as roots. A focused shape inside
+    /// another focused shape is left out: it comes with its ancestor's subtree.
+    fn focus_roots(tree: ShapesPoolRef, focus: &FocusMode, root_ids: &[Uuid]) -> Vec<Uuid> {
+        fn visit(tree: ShapesPoolRef, focus: &FocusMode, id: Uuid, out: &mut Vec<Uuid>) {
+            if focus.shapes.contains(&id) {
+                out.push(id);
+                return;
+            }
+            let Some(shape) = tree.get(&id) else { return };
+            for child in children_paint_order(tree, shape) {
+                visit(tree, focus, child, out);
+            }
+            if let Some(mask_id) = shape.mask_id() {
+                visit(tree, focus, mask_id, out);
+            }
+        }
+
+        if focus.shapes.is_empty() {
+            return root_ids.to_vec();
+        }
+        let mut out = Vec::new();
+        for &id in root_ids {
+            visit(tree, focus, id, &mut out);
+        }
+        out
+    }
+
+    /// The top-level shapes a render starts from: `base_object` alone when it
+    /// is set, otherwise the children of the root frame.
+    fn render_root_ids(base_object: Option<&Uuid>, tree: ShapesPoolRef) -> Result<Vec<Uuid>> {
+        if let Some(shape_id) = base_object {
+            return Ok(vec![*shape_id]);
+        }
+        let Some(root) = tree.get(&Uuid::nil()) else {
+            return Err(Error::CriticalError("Root shape not found".to_string()));
+        };
+        Ok(root.children_ids(false))
+    }
+
     pub fn render_shape_tree_partial(
         &mut self,
         base_object: Option<&Uuid>,
@@ -4336,16 +4680,7 @@ impl RenderState {
     ) -> Result<FrameType> {
         let mut should_stop = false;
         self.viewer_render_root = base_object.copied();
-        let root_ids = {
-            if let Some(shape_id) = base_object {
-                vec![*shape_id]
-            } else {
-                let Some(root) = tree.get(&Uuid::nil()) else {
-                    return Err(Error::CriticalError("Root shape not found".to_string()));
-                };
-                root.children_ids(false)
-            }
-        };
+        let root_ids = Self::render_root_ids(base_object, tree)?;
 
         while !should_stop {
             if let Some(current_tile) = self.current_tile {
@@ -4359,8 +4694,36 @@ impl RenderState {
                         .has_cached_tile_surface(current_tile, self.get_scale())
                 {
                     performance::begin_measure!("render_shape_tree::uncached");
-                    let (is_empty, early_return) = self
-                        .render_shape_tree_partial_uncached(tree, timestamp, allow_stop, false)?;
+                    // let (is_empty, early_return) = self
+                    //     .render_shape_tree_partial_uncached(tree, timestamp, allow_stop, false)?;
+                    let mut is_empty = true;
+                    let mut early_return = false;
+                    let mut iteration = 0;
+                    while self.cur_displaylistitem != self.displaylist.len() {
+                        self.render_displaylistitem(
+                            tree,
+                            SurfaceId::Current,
+                            self.displaylist[self.cur_displaylistitem].clone(),
+                        );
+                        self.cur_displaylistitem += 1;
+                        // We try to avoid doing too many calls to get_time
+                        if allow_stop && self.should_stop_rendering(iteration, timestamp) {
+                            is_empty = false;
+                            early_return = true;
+                            break;
+                        }
+                        // Keep GPU ops buffers bounded when many shapes paint cheaply to
+                        // Current (release packs far more per Partial than debug).
+                        let drain_every = self.options.partial_gpu_drain_every_n;
+                        if allow_stop
+                            && drain_every > 0
+                            && iteration > 0
+                            && iteration % drain_every == 0
+                        {
+                            Self::drain_partial_gpu_soft();
+                        }
+                        iteration += 1;
+                    }
 
                     #[cfg(target_arch = "wasm32")]
                     if self.options.capture_frames > 0 {
@@ -4492,6 +4855,9 @@ impl RenderState {
                 if !valid_ids.is_empty() {
                     self.current_tile_had_shapes = true;
                 }
+
+                // Replay the render's paint list from the start for this tile.
+                self.cur_displaylistitem = 0;
 
                 self.pending_nodes
                     .extend(valid_ids.into_iter().map(|id| NodeRenderState {
