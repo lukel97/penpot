@@ -142,8 +142,7 @@ pub(crate) fn render_direct_frame_drop_shadow(
 }
 
 fn frame_shadow_antialias(state: &RenderState, frame: &Shape, scale: f32) -> bool {
-    !state.options.is_fast_mode()
-        && frame.should_use_antialias(scale, state.options.antialias_threshold)
+    frame.should_use_antialias(scale, state.options.antialias_threshold)
 }
 
 fn spread_outset(spread: f32) -> Option<f32> {

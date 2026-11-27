@@ -298,7 +298,6 @@ pub extern "C" fn set_view_start() -> Result<()> {
         VIEW_INTERACTION_START = performance::get_time();
     }
     performance::begin_measure!("set_view_start");
-    get_render_state().options.set_fast_mode(true);
     performance::end_measure!("set_view_start");
     Ok(())
 }
@@ -314,7 +313,6 @@ pub extern "C" fn set_view_end() -> Result<()> {
     with_state!(state, {
         performance::begin_measure!("set_view_end");
         let render_state = get_render_state();
-        render_state.options.set_fast_mode(false);
         render_state.tile_viewbox.update(&render_state.viewbox);
 
         if render_state.options.is_profile_rebuild_tiles() {
@@ -357,7 +355,6 @@ pub extern "C" fn set_modifiers_start() -> Result<()> {
     let render_state = get_render_state();
     render_state.moving_extrects.clear();
     render_state.clear_slices();
-    render_state.options.set_fast_mode(true);
     render_state.options.set_interactive_transform(true);
     performance::end_measure!("set_modifiers_start");
     Ok(())
@@ -375,7 +372,6 @@ pub extern "C" fn set_modifiers_end() -> Result<()> {
     render_state.moving_extrects.clear();
     // The slices were drawn in fast mode: the final render needs none of them.
     render_state.clear_slices();
-    render_state.options.set_fast_mode(false);
     render_state.options.set_interactive_transform(false);
     performance::end_measure!("set_modifiers_end");
     Ok(())

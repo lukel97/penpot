@@ -1288,9 +1288,6 @@ impl RenderState {
         clip_bounds: Option<&ClipStack>,
         target_surface: SurfaceId,
     ) {
-        if !self.draws_background_blur() {
-            return;
-        }
         if matches!(shape.shape_type, Type::SVGRaw(_)) {
             return;
         }
@@ -1697,14 +1694,6 @@ impl RenderState {
             return Ok(());
         }
 
-        let fast_mode = self.options.is_fast_mode();
-        // During pan/zoom (fast mode) tiles are rendered without shadows/blur.
-        // Do not write them into the doc/tile atlases: render_from_cache overlays
-        // HQ tile textures on the scaled doc-atlas backdrop, and shadowless tiles
-        // would leave permanent holes until the post-gesture full render.
-        if fast_mode {
-            return Ok(());
-        }
         // Decide *now* (at the first real cache blit) whether we need to clear Cache.
         // This avoids clearing Cache on renders that don't actually paint tiles (e.g. hover/UI),
         // while still preventing stale pixels from surviving across full-quality renders.
@@ -1935,14 +1924,12 @@ impl RenderState {
             | innershadows_surface_id as u32
             | text_drop_shadows_surface_id as u32;
 
-        let fast_mode = self.options.is_fast_mode();
         let skip_drop_shadows = self.should_skip_drop_shadows();
         // Skip anti-aliasing entirely during fast_mode (interactive
         // gestures + pan/zoom). AA edge sampling is per-pixel and adds
         // up across many shapes; reverts to full quality on commit.
-        let antialias = !fast_mode
-            && shape.should_use_antialias(self.get_scale(), self.options.antialias_threshold);
-        let skip_effects = fast_mode;
+        let antialias =
+            shape.should_use_antialias(self.get_scale(), self.options.antialias_threshold);
 
         let has_nested_fills = self
             .nested_fills
@@ -2139,15 +2126,11 @@ impl RenderState {
         } else if shape_has_blur {
             shape.to_mut().set_blur(None);
         }
-        if skip_effects {
-            shape.to_mut().set_blur(None);
-        }
 
         // For non-text, non-SVG shapes in the normal rendering path, apply blur
         // via a single save_layer on each render surface
         // Clip correctness is preserved
-        let blur_sigma_for_layers: Option<f32> = if !skip_effects
-            && apply_to_current_surface
+        let blur_sigma_for_layers: Option<f32> = if apply_to_current_surface
             && fills_surface_id == SurfaceId::Fills
             && !matches!(shape.shape_type, Type::Text(_))
             && !matches!(shape.shape_type, Type::SVGRaw(_))
@@ -2209,12 +2192,11 @@ impl RenderState {
                 // paragraphs when valid. Skip builder rebuild + Skia layout.
                 let can_use_layout_cache = !shape.has_visible_strokes()
                     && parent_shadows.is_none()
-                    && (skip_effects
-                        || (shape.blur.is_none()
-                            && !shape
-                                .drop_shadows_visible()
-                                .any(|s| s.is_perceptible_at_scale(self.get_scale()))
-                            && shape.inner_shadow_paints().is_empty()));
+                    && (shape.blur.is_none()
+                        && !shape
+                            .drop_shadows_visible()
+                            .any(|s| s.is_perceptible_at_scale(self.get_scale()))
+                        && shape.inner_shadow_paints().is_empty());
                 let overview = parent_shadows.is_none()
                     && text::paint_overview_block(self, &shape, fills_surface_id);
                 if !overview {
@@ -2255,8 +2237,91 @@ impl RenderState {
                             )
                         })
                         .unzip();
-                    if skip_effects {
-                        // Fast path: render fills and strokes only (skip shadows/blur).
+
+                    let shape_scale = self.get_scale();
+                    let drop_shadows = if skip_drop_shadows {
+                        Vec::new()
+                    } else {
+                        shape
+                            .drop_shadows_visible()
+                            .filter(|s| s.is_perceptible_at_scale(shape_scale))
+                            .map(|shadow| {
+                                let mut paint = skia_safe::Paint::default();
+                                paint.set_image_filter(shadow.get_drop_shadow_filter());
+                                paint
+                            })
+                            .collect()
+                    };
+
+                    let inner_shadows = shape.inner_shadow_paints();
+                    let blur_filter = shape.image_filter(1.);
+                    let mut paragraphs_with_shadows =
+                        text_content.paragraph_builder_group_from_text(Some(true));
+                    let (mut stroke_paragraphs_with_shadows_list, _shadow_opacities): (
+                        Vec<_>,
+                        Vec<_>,
+                    ) = shape
+                        .visible_strokes()
+                        .rev()
+                        .map(|stroke| {
+                            text::stroke_paragraph_builder_group_from_text(
+                                text_content,
+                                stroke,
+                                &shape.selrect(),
+                                Some(true),
+                            )
+                        })
+                        .unzip();
+
+                    if let Some(parent_shadows) = parent_shadows {
+                        if !skip_drop_shadows {
+                            if !shape.has_visible_strokes() {
+                                for shadow in parent_shadows {
+                                    text::render(
+                                        Some(self),
+                                        None,
+                                        &shape,
+                                        &mut paragraphs_with_shadows,
+                                        text_drop_shadows_surface_id.into(),
+                                        Some(&shadow),
+                                        blur_filter.as_ref(),
+                                        None,
+                                        None,
+                                    )?;
+                                }
+                            } else {
+                                shadows::render_text_shadows(
+                                    self,
+                                    &shape,
+                                    &mut paragraphs_with_shadows,
+                                    &mut stroke_paragraphs_with_shadows_list,
+                                    text_drop_shadows_surface_id.into(),
+                                    &parent_shadows,
+                                    &blur_filter,
+                                    &stroke_kinds,
+                                    text_content,
+                                )?;
+                            }
+                        }
+                    } else {
+                        // 1. Text drop shadows
+                        if !shape.has_visible_strokes() {
+                            for shadow in &drop_shadows {
+                                text::render(
+                                    Some(self),
+                                    None,
+                                    &shape,
+                                    &mut paragraphs_with_shadows,
+                                    text_drop_shadows_surface_id.into(),
+                                    Some(shadow),
+                                    blur_filter.as_ref(),
+                                    None,
+                                    None,
+                                )?;
+                            }
+                        }
+
+                        // 2. Text fills
                         text::render(
                             Some(self),
                             None,
@@ -2264,11 +2329,25 @@ impl RenderState {
                             &mut paragraph_builders,
                             Some(fills_surface_id),
                             None,
-                            None,
+                            blur_filter.as_ref(),
                             text_fill_inset,
                             None,
                         )?;
 
+                        // 3. Stroke drop shadows
+                        shadows::render_text_shadows(
+                            self,
+                            &shape,
+                            &mut paragraphs_with_shadows,
+                            &mut stroke_paragraphs_with_shadows_list,
+                            text_drop_shadows_surface_id.into(),
+                            &drop_shadows,
+                            &blur_filter,
+                            &stroke_kinds,
+                            text_content,
+                        )?;
+
+                        // 4. Stroke fills
                         for (i, (stroke_paragraphs, layer_opacity)) in stroke_paragraphs_list
                             .iter_mut()
                             .zip(stroke_opacities.iter())
@@ -2284,7 +2363,7 @@ impl RenderState {
                                     stroke_paragraphs,
                                     &mut fill_builders,
                                     Some(strokes_surface_id),
-                                    None,
+                                    blur_filter.as_ref(),
                                     text_stroke_blur_outset,
                                     *layer_opacity,
                                 )?;
@@ -2295,7 +2374,7 @@ impl RenderState {
                                     &shape,
                                     stroke_paragraphs,
                                     Some(strokes_surface_id),
-                                    None,
+                                    blur_filter.as_ref(),
                                     text_stroke_blur_outset,
                                     *layer_opacity,
                                 )?;
@@ -2307,7 +2386,7 @@ impl RenderState {
                                     stroke_paragraphs,
                                     Some(strokes_surface_id),
                                     None,
-                                    None,
+                                    blur_filter.as_ref(),
                                     text_stroke_blur_outset,
                                     None,
                                     *layer_opacity,
@@ -2325,209 +2404,37 @@ impl RenderState {
                                 &mut emoji_builders,
                                 &mut deco_builders,
                                 strokes_surface_id,
-                                None,
+                                blur_filter.as_ref(),
                             );
                         }
-                    } else {
-                        let shape_scale = self.get_scale();
-                        let drop_shadows = if skip_drop_shadows {
-                            Vec::new()
-                        } else {
-                            shape
-                                .drop_shadows_visible()
-                                .filter(|s| s.is_perceptible_at_scale(shape_scale))
-                                .map(|shadow| {
-                                    let mut paint = skia_safe::Paint::default();
-                                    paint.set_image_filter(shadow.get_drop_shadow_filter());
-                                    paint
-                                })
-                                .collect()
-                        };
 
-                        let inner_shadows = shape.inner_shadow_paints();
-                        let blur_filter = shape.image_filter(1.);
-                        let mut paragraphs_with_shadows =
-                            text_content.paragraph_builder_group_from_text(Some(true));
-                        let (mut stroke_paragraphs_with_shadows_list, _shadow_opacities): (
-                            Vec<_>,
-                            Vec<_>,
-                        ) = shape
-                            .visible_strokes()
-                            .rev()
-                            .map(|stroke| {
-                                text::stroke_paragraph_builder_group_from_text(
-                                    text_content,
-                                    stroke,
-                                    &shape.selrect(),
-                                    Some(true),
-                                )
-                            })
-                            .unzip();
+                        // 5. Stroke inner shadows
+                        shadows::render_text_shadows(
+                            self,
+                            &shape,
+                            &mut paragraphs_with_shadows,
+                            &mut stroke_paragraphs_with_shadows_list,
+                            Some(innershadows_surface_id),
+                            &inner_shadows,
+                            &blur_filter,
+                            &stroke_kinds,
+                            text_content,
+                        )?;
 
-                        if let Some(parent_shadows) = parent_shadows {
-                            if !skip_drop_shadows {
-                                if !shape.has_visible_strokes() {
-                                    for shadow in parent_shadows {
-                                        text::render(
-                                            Some(self),
-                                            None,
-                                            &shape,
-                                            &mut paragraphs_with_shadows,
-                                            text_drop_shadows_surface_id.into(),
-                                            Some(&shadow),
-                                            blur_filter.as_ref(),
-                                            None,
-                                            None,
-                                        )?;
-                                    }
-                                } else {
-                                    shadows::render_text_shadows(
-                                        self,
-                                        &shape,
-                                        &mut paragraphs_with_shadows,
-                                        &mut stroke_paragraphs_with_shadows_list,
-                                        text_drop_shadows_surface_id.into(),
-                                        &parent_shadows,
-                                        &blur_filter,
-                                        &stroke_kinds,
-                                        text_content,
-                                    )?;
-                                }
-                            }
-                        } else {
-                            // 1. Text drop shadows
-                            if !shape.has_visible_strokes() {
-                                for shadow in &drop_shadows {
-                                    text::render(
-                                        Some(self),
-                                        None,
-                                        &shape,
-                                        &mut paragraphs_with_shadows,
-                                        text_drop_shadows_surface_id.into(),
-                                        Some(shadow),
-                                        blur_filter.as_ref(),
-                                        None,
-                                        None,
-                                    )?;
-                                }
-                            }
-
-                            // 2. Text fills
-                            text::render(
-                                Some(self),
-                                None,
-                                &shape,
-                                &mut paragraph_builders,
-                                Some(fills_surface_id),
-                                None,
-                                blur_filter.as_ref(),
-                                text_fill_inset,
-                                None,
-                            )?;
-
-                            // 3. Stroke drop shadows
-                            shadows::render_text_shadows(
-                                self,
-                                &shape,
-                                &mut paragraphs_with_shadows,
-                                &mut stroke_paragraphs_with_shadows_list,
-                                text_drop_shadows_surface_id.into(),
-                                &drop_shadows,
-                                &blur_filter,
-                                &stroke_kinds,
-                                text_content,
-                            )?;
-
-                            // 4. Stroke fills
-                            for (i, (stroke_paragraphs, layer_opacity)) in stroke_paragraphs_list
-                                .iter_mut()
-                                .zip(stroke_opacities.iter())
-                                .enumerate()
-                            {
-                                if stroke_kinds[i] == StrokeKind::Inner {
-                                    let mut fill_builders =
-                                        text_content.paragraph_builder_group_from_text(None);
-                                    text::render_inner_stroke(
-                                        Some(self),
-                                        None,
-                                        &shape,
-                                        stroke_paragraphs,
-                                        &mut fill_builders,
-                                        Some(strokes_surface_id),
-                                        blur_filter.as_ref(),
-                                        text_stroke_blur_outset,
-                                        *layer_opacity,
-                                    )?;
-                                } else if stroke_kinds[i] == StrokeKind::Outer {
-                                    text::render_outer_stroke(
-                                        Some(self),
-                                        None,
-                                        &shape,
-                                        stroke_paragraphs,
-                                        Some(strokes_surface_id),
-                                        blur_filter.as_ref(),
-                                        text_stroke_blur_outset,
-                                        *layer_opacity,
-                                    )?;
-                                } else {
-                                    text::render_with_bounds_outset(
-                                        Some(self),
-                                        None,
-                                        &shape,
-                                        stroke_paragraphs,
-                                        Some(strokes_surface_id),
-                                        None,
-                                        blur_filter.as_ref(),
-                                        text_stroke_blur_outset,
-                                        None,
-                                        *layer_opacity,
-                                    )?;
-                                }
-                            }
-
-                            if shape.has_visible_strokes() && text_content.has_non_ascii() {
-                                let mut emoji_builders =
-                                    text_content.paragraph_builder_group_opaque();
-                                let mut deco_builders =
-                                    text_content.paragraph_builder_group_from_text(None);
-                                text::render_emoji_overlay(
-                                    self,
+                        // 6. Fill Inner shadows
+                        if !shape.has_visible_strokes() {
+                            for shadow in &inner_shadows {
+                                text::render(
+                                    Some(self),
+                                    None,
                                     &shape,
-                                    &mut emoji_builders,
-                                    &mut deco_builders,
-                                    strokes_surface_id,
+                                    &mut paragraphs_with_shadows,
+                                    Some(innershadows_surface_id),
+                                    Some(shadow),
                                     blur_filter.as_ref(),
-                                );
-                            }
-
-                            // 5. Stroke inner shadows
-                            shadows::render_text_shadows(
-                                self,
-                                &shape,
-                                &mut paragraphs_with_shadows,
-                                &mut stroke_paragraphs_with_shadows_list,
-                                Some(innershadows_surface_id),
-                                &inner_shadows,
-                                &blur_filter,
-                                &stroke_kinds,
-                                text_content,
-                            )?;
-
-                            // 6. Fill Inner shadows
-                            if !shape.has_visible_strokes() {
-                                for shadow in &inner_shadows {
-                                    text::render(
-                                        Some(self),
-                                        None,
-                                        &shape,
-                                        &mut paragraphs_with_shadows,
-                                        Some(innershadows_surface_id),
-                                        Some(shadow),
-                                        blur_filter.as_ref(),
-                                        None,
-                                        None,
-                                    )?;
-                                }
+                                    None,
+                                    None,
+                                )?;
                             }
                         }
                     }
@@ -2595,27 +2502,18 @@ impl RenderState {
                         antialias,
                         outset,
                     )?;
-                    if !skip_effects {
-                        for stroke in &visible_strokes {
-                            shadows::render_stroke_inner_shadows(
-                                self,
-                                shape,
-                                stroke,
-                                antialias,
-                                innershadows_surface_id,
-                            )?;
-                        }
+                    for stroke in &visible_strokes {
+                        shadows::render_stroke_inner_shadows(
+                            self,
+                            shape,
+                            stroke,
+                            antialias,
+                            innershadows_surface_id,
+                        )?;
                     }
                 }
 
-                if !skip_effects {
-                    shadows::render_fill_inner_shadows(
-                        self,
-                        shape,
-                        antialias,
-                        innershadows_surface_id,
-                    );
-                }
+                shadows::render_fill_inner_shadows(self, shape, antialias, innershadows_surface_id);
 
                 if blur_filter_for_layers.is_some() {
                     self.surfaces.canvas(innershadows_surface_id).restore();
@@ -2922,19 +2820,12 @@ impl RenderState {
         let _start = performance::begin_timed_log!("render_preview");
         performance::begin_measure!("render_preview");
 
-        // Enable fast_mode during preview to skip expensive effects (blur, shadows).
-        // Restore the previous state afterward so the final render is full quality.
-        let current_fast_mode = self.options.is_fast_mode();
-        self.options.set_fast_mode(true);
-
         // Skip tile rebuilding during preview - we'll do it at the end
         // Just rebuild tiles for touched shapes and render synchronously
         self.rebuild_touched_tiles(tree);
 
         // Use the sync render path
         self.start_render_loop(None, tree, timestamp, true)?;
-
-        self.options.set_fast_mode(current_fast_mode);
 
         performance::end_measure!("render_preview");
         performance::end_timed_log!("render_preview", _start);
@@ -2996,7 +2887,7 @@ impl RenderState {
         let preserve_target = self.preserve_target_during_render;
         self.preserve_target_during_render = false;
 
-        if preserve_target && self.options.is_fast_mode() {
+        if preserve_target {
             self.rebuild_tile_index(tree);
         }
 
@@ -3158,21 +3049,11 @@ impl RenderState {
             && !self.viewport_presented;
 
         if should_compose {
-            // Fast mode skips the tile atlas; use the same doc-atlas + scale
-            // overlays as render_from_cache instead of composing empty slots.
-            if self.options.is_fast_mode() {
-                self.surfaces.draw_combined_atlas_to_backbuffer(
-                    &self.viewbox,
-                    &self.tile_viewbox,
-                    self.background_color,
-                );
-            } else {
-                self.surfaces.draw_tile_atlas_to_backbuffer(
-                    &self.viewbox,
-                    &self.tile_viewbox,
-                    self.background_color,
-                );
-            }
+            self.surfaces.draw_tile_atlas_to_backbuffer(
+                &self.viewbox,
+                &self.tile_viewbox,
+                self.background_color,
+            );
         }
 
         match frame_type {
@@ -3198,12 +3079,12 @@ impl RenderState {
                 if !self.viewport_presented {
                     // A full-quality frame is now complete (no early viewport
                     // present). Rebuild crop cache and present.
-                    if !self.options.is_fast_mode() && !self.options.is_interactive_transform() {
+                    if !self.options.is_interactive_transform() {
                         self.rebuild_backbuffer_crop_cache(tree);
                     }
                     self.present_frame(tree);
                     wapi::notify_tiles_render_complete!();
-                } else if !self.options.is_fast_mode() && !self.options.is_interactive_transform() {
+                } else if !self.options.is_interactive_transform() {
                     // Interest fill finished after ViewportReady. Backbuffer
                     // still holds the viewport compose; rebuild crop cache
                     // off the sharp-snap frame.
@@ -3409,27 +3290,11 @@ impl RenderState {
         crate::get_gpu_state().context.flush(None);
     }
 
-    /// Gating for the masked-group layer filter: its shadows follow the
-    /// container drop-shadow rules, its blur follows fast mode.
-    #[inline]
-    pub(crate) fn masked_group_layer_skips(&self) -> (bool, bool) {
-        (self.should_skip_drop_shadows(), self.options.is_fast_mode())
-    }
-
-    /// Background blurs are left out in fast mode.
-    #[inline]
-    pub(crate) fn draws_background_blur(&self) -> bool {
-        !self.options.is_fast_mode()
-    }
-
     /// Skip all drop/inner shadows in fast mode, or when even a large design-space
     /// shadow would be subpixel. Otherwise filter per shadow via
     /// [`Shadow::is_perceptible_at_scale_for`] (stricter for recursive shapes).
     #[inline]
     pub(crate) fn should_skip_drop_shadows(&self) -> bool {
-        if self.options.is_fast_mode() {
-            return true;
-        }
         let scale = self.get_scale();
         scale * crate::shapes::DROP_SHADOW_LARGE_DESIGN_PX
             < crate::shapes::DROP_SHADOW_MIN_DEVICE_PX
@@ -3499,8 +3364,8 @@ impl RenderState {
                 // A masked group's blur and shadows are applied as a single
                 // image filter over the whole masked result.
                 let scale = self.get_scale();
-                let (skip_shadows, skip_blur) = self.masked_group_layer_skips();
-                let filter = element.masked_group_layer_filter(scale, skip_shadows, skip_blur);
+                let filter =
+                    element.masked_group_layer_filter(scale, self.should_skip_drop_shadows());
 
                 // Unconditional: `render_shape_exit` runs on a later walker pass
                 // and restores this from the shape type alone. Gating it on the
@@ -3509,9 +3374,8 @@ impl RenderState {
                 self.surfaces.canvas(target_surface).save();
                 if filter.is_some() {
                     if let Some(clips) = clip_bounds {
-                        let antialias = !self.options.is_fast_mode()
-                            && element
-                                .should_use_antialias(scale, self.options.antialias_threshold);
+                        let antialias =
+                            element.should_use_antialias(scale, self.options.antialias_threshold);
                         self.clip_target_surface_to_stack(clips, target_surface, scale, antialias);
                     }
                 }
@@ -3550,16 +3414,11 @@ impl RenderState {
             paint.set_blend_mode(element.blend_mode().into());
             paint.set_alpha_f(element.opacity());
 
-            // Skip frame-level blur in fast mode (pan/zoom).
-            if !self.options.is_fast_mode() {
-                if let Some(frame_blur) = Self::frame_clip_layer_blur(element) {
-                    let scale = self.get_scale();
-                    let sigma = radius_to_sigma(frame_blur.value * scale);
-                    if let Some(filter) =
-                        skia::image_filters::blur((sigma, sigma), None, None, None)
-                    {
-                        paint.set_image_filter(filter);
-                    }
+            if let Some(frame_blur) = Self::frame_clip_layer_blur(element) {
+                let scale = self.get_scale();
+                let sigma = radius_to_sigma(frame_blur.value * scale);
+                if let Some(filter) = skia::image_filters::blur((sigma, sigma), None, None, None) {
+                    paint.set_image_filter(filter);
                 }
             }
 
@@ -4384,8 +4243,7 @@ impl RenderState {
         }
 
         if let Some(clips) = clip_bounds.as_ref() {
-            let antialias = !self.options.is_fast_mode()
-                && element.should_use_antialias(scale, self.options.antialias_threshold);
+            let antialias = element.should_use_antialias(scale, self.options.antialias_threshold);
             self.surfaces.canvas(target_surface).save();
             self.clip_target_surface_to_stack(clips, target_surface, scale, antialias);
             self.surfaces
@@ -4431,18 +4289,14 @@ impl RenderState {
     ) -> Option<skia::ImageFilter> {
         match filter {
             LayerFilter::None => None,
-            // Skip frame-level blur in fast mode (pan/zoom).
-            LayerFilter::FrameBlur(_) if self.options.is_fast_mode() => None,
             LayerFilter::FrameBlur(id) => {
                 let blur = tree.get(&id)?.frame_clip_layer_blur()?;
                 let sigma = radius_to_sigma(blur.value * self.get_scale());
                 skia::image_filters::blur((sigma, sigma), None, None, None)
             }
-            LayerFilter::MaskedGroup(id) => tree.get(&id)?.masked_group_layer_filter(
-                self.get_scale(),
-                self.should_skip_drop_shadows(),
-                self.options.is_fast_mode(),
-            ),
+            LayerFilter::MaskedGroup(id) => tree
+                .get(&id)?
+                .masked_group_layer_filter(self.get_scale(), self.should_skip_drop_shadows()),
         }
     }
 
@@ -4520,8 +4374,7 @@ impl RenderState {
                 // board has an inner stroke, so clipped overflow doesn't show at the
                 // stroke's edge (render.rs ~4424).
                 let inset = board.has_inner_stroke().then_some(1.0 / scale);
-                let antialias = !self.options.is_fast_mode()
-                    && board.should_use_antialias(scale, self.options.antialias_threshold);
+                let antialias = board.should_use_antialias(scale, self.options.antialias_threshold);
 
                 self.surfaces.canvas(target_surface).save();
                 if let Some(clip) = NodeRenderState::append_child_clip(board, None, None, inset) {
@@ -5130,7 +4983,6 @@ impl RenderState {
     fn update_slices(&mut self, tree: ShapesPoolRef) {
         self.slice_cut = None;
         if !self.options.is_interactive_transform()
-            || !self.options.is_fast_mode()
             || self.viewer_masked_pass()
             || !self.displaylist_valid
         {
@@ -5231,12 +5083,11 @@ impl RenderState {
     /// every time, straight over the image of what lies below.
     fn render_tile_in_slices(&mut self, tree: ShapesPoolRef, tile: tiles::Tile, cut: &SliceCut) {
         let end = self.displaylist.len();
-        if self.draws_background_blur()
-            && self
-                .slices
-                .above_blurs
-                .iter()
-                .any(|(id, mask)| !self.culls_shape(tree, id, *mask))
+        if self
+            .slices
+            .above_blurs
+            .iter()
+            .any(|(id, mask)| !self.culls_shape(tree, id, *mask))
         {
             self.render_slice(tree, &[], 0..end);
             return;
@@ -5250,7 +5101,7 @@ impl RenderState {
             .with_outset((SLICE_BORDER, SLICE_BORDER));
         let origin = (drawable.left as f32, drawable.top as f32);
         // A background blur in the middle slice reads the margins too.
-        let below_rect = if self.slices.middle_blurs && self.draws_background_blur() {
+        let below_rect = if self.slices.middle_blurs {
             self.surfaces.tile_surface_rect()
         } else {
             drawable
@@ -5502,7 +5353,6 @@ impl RenderState {
 
                 let viewer_masked_pass = self.viewer_masked_pass();
                 let current_scale = self.get_scale();
-                let draws_background_blur = self.draws_background_blur();
 
                 let Some(ids) = self.tiles.get_shapes_at(next_tile) else {
                     // If the tile is empty we do not need to render it.
@@ -5524,17 +5374,13 @@ impl RenderState {
                 // If so, we need ALL root shapes rendered (not just those
                 // assigned to this tile) because the blur snapshots Current
                 // which must contain the shapes behind it.
-                let bg_blur_reach = if !draws_background_blur {
-                    None
-                } else {
-                    Self::background_blur_in_tile(
-                        tree,
-                        root_ids.iter().filter(|id| ids.contains(*id)).copied(),
-                        self.render_area,
-                        current_scale,
-                        self.surfaces.margins().width as f32,
-                    )
-                };
+                let bg_blur_reach = Self::background_blur_in_tile(
+                    tree,
+                    root_ids.iter().filter(|id| ids.contains(*id)).copied(),
+                    self.render_area,
+                    current_scale,
+                    self.surfaces.margins().width as f32,
+                );
                 let tile_has_bg_blur = bg_blur_reach.is_some();
                 if let Some(reach) = bg_blur_reach {
                     self.group_reach.push(reach);
@@ -5600,9 +5446,7 @@ impl RenderState {
         // cached_viewbox here would make zoom_changed() return false,
         // so set_view_end would skip tile invalidation and the next
         // full render would reuse the low-quality tiles.
-        if !self.options.is_fast_mode() {
-            self.cached_viewbox = self.viewbox;
-        }
+        self.cached_viewbox = self.viewbox;
 
         // Visible done with interest still queued and we yielded: present
         // viewport now, keep Partial-like rAFs for the ring.

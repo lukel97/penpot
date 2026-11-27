@@ -2067,7 +2067,6 @@ impl Shape {
         &self,
         scale: f32,
         skip_shadows: bool,
-        skip_blur: bool,
     ) -> Option<skia::ImageFilter> {
         if !self.is_masked_group() {
             return None;
@@ -2097,16 +2096,14 @@ impl Shape {
             None
         };
 
-        if !skip_blur {
-            if let Some(blur) = self.masked_group_layer_blur() {
-                // Scale the sigma, not the radius — see `Shadow::scale_to_device`.
-                let sigma = radius_to_sigma(blur.value) * scale;
-                // Keep the shadows if the blur filter cannot be built.
-                if let Some(blurred) =
-                    skia::image_filters::blur((sigma, sigma), None, filter.clone(), None)
-                {
-                    filter = Some(blurred);
-                }
+        if let Some(blur) = self.masked_group_layer_blur() {
+            // Scale the sigma, not the radius — see `Shadow::scale_to_device`.
+            let sigma = radius_to_sigma(blur.value) * scale;
+            // Keep the shadows if the blur filter cannot be built.
+            if let Some(blurred) =
+                skia::image_filters::blur((sigma, sigma), None, filter.clone(), None)
+            {
+                filter = Some(blurred);
             }
         }
 
@@ -2540,14 +2537,14 @@ mod tests {
         // Too small for the workspace filter at 1x, but export draws it.
         let shape = masked_group_with(vec![inner_shadow(1.0, (0.0, 0.0))], None);
 
-        assert!(shape.masked_group_layer_filter(1.0, false, false).is_none());
+        assert!(shape.masked_group_layer_filter(1.0, false).is_none());
         assert!(shape.masked_group_inner_shadow_filter().is_some());
     }
 
     #[test]
     fn masked_group_layer_filter_is_none_without_effects() {
         let shape = masked_group_with(vec![], None);
-        assert!(shape.masked_group_layer_filter(1.0, false, false).is_none());
+        assert!(shape.masked_group_layer_filter(1.0, false).is_none());
     }
 
     #[test]
@@ -2555,13 +2552,13 @@ mod tests {
         let mut shape = masked_group_with(vec![drop_shadow(4.0, 0.0, (10.0, 0.0))], None);
         shape.set_shape_type(Type::Group(Group { masked: false }));
 
-        assert!(shape.masked_group_layer_filter(1.0, false, false).is_none());
+        assert!(shape.masked_group_layer_filter(1.0, false).is_none());
     }
 
     #[test]
     fn masked_group_layer_filter_ignores_hidden_shadows() {
         let shape = masked_group_with(vec![hidden_drop_shadow(4.0, (10.0, 0.0))], None);
-        assert!(shape.masked_group_layer_filter(1.0, false, false).is_none());
+        assert!(shape.masked_group_layer_filter(1.0, false).is_none());
     }
 
     #[test]
@@ -2569,7 +2566,7 @@ mod tests {
         let shape = masked_group_with(vec![drop_shadow(4.0, 0.0, (20.0, 10.0))], None);
 
         let filter = shape
-            .masked_group_layer_filter(1.0, false, false)
+            .masked_group_layer_filter(1.0, false)
             .expect("drop shadow should produce a filter");
         let bounds = filter.compute_fast_bounds(unit_rect());
 
@@ -2584,10 +2581,10 @@ mod tests {
     fn masked_group_layer_filter_includes_inner_shadows() {
         let shape = masked_group_with(vec![inner_shadow(4.0, (20.0, 10.0))], None);
 
-        assert!(shape.masked_group_layer_filter(1.0, false, false).is_some());
+        assert!(shape.masked_group_layer_filter(1.0, false).is_some());
 
         // Inner shadows are shadows too: `skip_shadows` drops them.
-        assert!(shape.masked_group_layer_filter(1.0, true, false).is_none());
+        assert!(shape.masked_group_layer_filter(1.0, true).is_none());
     }
 
     #[test]
@@ -2597,11 +2594,11 @@ mod tests {
         let shape = masked_group_with(vec![drop_shadow(0.0, 0.0, (20.0, 0.0))], None);
 
         let at_1x = shape
-            .masked_group_layer_filter(1.0, false, false)
+            .masked_group_layer_filter(1.0, false)
             .expect("filter at 1x")
             .compute_fast_bounds(unit_rect());
         let at_2x = shape
-            .masked_group_layer_filter(2.0, false, false)
+            .masked_group_layer_filter(2.0, false)
             .expect("filter at 2x")
             .compute_fast_bounds(unit_rect());
 
@@ -2613,14 +2610,14 @@ mod tests {
     }
 
     #[test]
-    fn masked_group_layer_filter_honours_skip_flags() {
+    fn masked_group_layer_filter_honours_skip_shadows() {
         let shape = masked_group_with(
             vec![drop_shadow(4.0, 0.0, (20.0, 0.0))],
             Some(Blur::new(BlurType::LayerBlur, false, 8.0)),
         );
 
         let without_shadows = shape
-            .masked_group_layer_filter(1.0, true, false)
+            .masked_group_layer_filter(1.0, true)
             .expect("blur still produces a filter");
         let bounds = without_shadows.compute_fast_bounds(unit_rect());
         // Blur grows the rect symmetrically; the shadow offset would not.
@@ -2629,8 +2626,7 @@ mod tests {
                 < 0.001
         );
 
-        assert!(shape.masked_group_layer_filter(1.0, false, true).is_some());
-        assert!(shape.masked_group_layer_filter(1.0, true, true).is_none());
+        assert!(shape.masked_group_layer_filter(1.0, false).is_some());
     }
 
     #[test]
@@ -2638,7 +2634,7 @@ mod tests {
         let shape = masked_group_with(vec![], Some(Blur::new(BlurType::LayerBlur, false, 8.0)));
 
         let filter = shape
-            .masked_group_layer_filter(1.0, false, false)
+            .masked_group_layer_filter(1.0, false)
             .expect("layer blur should produce a filter");
         let bounds = filter.compute_fast_bounds(unit_rect());
 
@@ -2656,8 +2652,8 @@ mod tests {
         // A container shadow needs a 4 device px footprint to be worth drawing.
         let shape = masked_group_with(vec![drop_shadow(8.0, 0.0, (0.0, 0.0))], None);
 
-        assert!(shape.masked_group_layer_filter(1.0, false, false).is_some());
-        assert!(shape.masked_group_layer_filter(0.1, false, false).is_none());
+        assert!(shape.masked_group_layer_filter(1.0, false).is_some());
+        assert!(shape.masked_group_layer_filter(0.1, false).is_none());
     }
 
     #[test]

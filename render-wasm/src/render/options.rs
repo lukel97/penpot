@@ -20,11 +20,8 @@ const ANTIALIAS_THRESHOLD: f32 = 7.0;
 pub struct RenderOptions {
     pub flags: u32,
     pub dpr: f32,
-    fast_mode: bool,
     /// Active while the user is interacting with a shape (drag, resize,
-    /// rotate). Implies `fast_mode` semantics for expensive effects but
-    /// keeps per-frame flushing enabled (unlike pan/zoom, where
-    /// `render_from_cache` drives target presentation).
+    /// rotate).
     interactive_transform: bool,
     /// Minimum on-screen size (CSS px at 1:1 zoom) above which vector antialiasing is enabled.
     pub antialias_threshold: f32,
@@ -44,7 +41,6 @@ impl Default for RenderOptions {
         Self {
             flags: 0,
             dpr: 1.0,
-            fast_mode: false,
             interactive_transform: false,
             antialias_threshold: ANTIALIAS_THRESHOLD,
             viewport_interest_area_threshold: VIEWPORT_INTEREST_AREA_THRESHOLD,
@@ -65,15 +61,6 @@ impl RenderOptions {
 
     pub fn is_profile_rebuild_tiles(&self) -> bool {
         self.flags & PROFILE_REBUILD_TILES == PROFILE_REBUILD_TILES
-    }
-
-    /// Use fast mode to enable / disable expensive operations
-    pub fn is_fast_mode(&self) -> bool {
-        self.fast_mode
-    }
-
-    pub fn set_fast_mode(&mut self, enabled: bool) {
-        self.fast_mode = enabled;
     }
 
     #[cfg(target_arch = "wasm32")]
