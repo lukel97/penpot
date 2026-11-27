@@ -388,6 +388,14 @@ impl ShapesPoolImpl {
             .is_some_and(|parent| self.modifiers.get(&idx) == Some(parent))
     }
 
+    /// The shapes whose children a structure modifier rewrites right now.
+    pub fn structure_ids(&self) -> Vec<Uuid> {
+        self.structure
+            .keys()
+            .map(|idx| self.shapes[*idx].id)
+            .collect()
+    }
+
     pub fn set_structure(&mut self, structure: HashMap<Uuid, Vec<StructureEntry>>) {
         // Convert HashMap<Uuid, V> to HashMap<usize, V> using indices
         // Initialize the cache cells for affected shapes

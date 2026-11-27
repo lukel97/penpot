@@ -82,8 +82,28 @@ pub struct NodeRenderState {
     flattened: bool,
 }
 
-#[derive(Clone)]
+/// Which image filter a layer gets. Replay builds the Skia filter from the
+/// shape as it is then, for the scale and render mode of the moment, so the
+/// display list itself holds none of those.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LayerFilter {
+    None,
+    /// The layer blur of this clipping frame.
+    FrameBlur(Uuid),
+    /// The shadows and layer blur of this masked group.
+    MaskedGroup(Uuid),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DisplayListItem {
+    /// Starts a shape's items. Replay skips the next `len` items when the
+    /// shape is hidden, filtered out, outside the tile or too small to see.
+    /// A mask is only skipped when hidden or filtered out.
+    Cull {
+        id: Uuid,
+        len: u32,
+        mask: bool,
+    },
     Shape {
         id: Uuid,
     },
@@ -95,9 +115,10 @@ pub enum DisplayListItem {
     SaveLayer {
         alpha: f32,
         blend: skia::BlendMode,
-        filter: Option<skia::ImageFilter>,
+        filter: LayerFilter,
     },
     Restore,
+    /// Replay skips it in fast mode and when no shadow is big enough to see.
     DropShadow {
         id: Uuid,
     },
@@ -378,6 +399,229 @@ pub(crate) fn children_paint_order(tree: ShapesPoolRef, element: &Shape) -> Vec<
     ids
 }
 
+/// Whether a shape, and so its whole subtree, paints nothing inside `area` at
+/// `scale`. This is the tree walk's test for each node.
+///
+/// A hidden shape never paints. A container, or a shape whose effects extend
+/// its bounds, is tested by its extrect because its content can reach beyond
+/// its selrect. Any other shape is tested by its selrect. A shape too small to
+/// see is culled too.
+///
+/// A mask is the alpha silhouette of its whole group, so only `hidden` culls
+/// it.
+fn shape_is_culled(shape: &Shape, tree: ShapesPoolRef, mask: bool, area: Rect, scale: f32) -> bool {
+    if shape.hidden {
+        return true;
+    }
+    if mask {
+        return false;
+    }
+    let is_container = matches!(shape.shape_type, Type::Frame(_) | Type::Group(_));
+    let bounds = if is_container || shape.has_effects_that_extend_bounds() {
+        shape.extrect(tree, scale)
+    } else {
+        shape.selrect()
+    };
+    !bounds.intersects(area) || shape.visually_insignificant(scale, tree)
+}
+
+/// A shape's items in a display list: its `Cull` header and what follows it.
+type ItemRange = std::ops::Range<usize>;
+
+/// `changed` plus every ancestor of its shapes: the shapes a rebuild walks.
+fn dirty_with_ancestors(tree: ShapesPoolRef, changed: &HashSet<Uuid>) -> HashSet<Uuid> {
+    let mut dirty = HashSet::with_capacity(changed.len() * 2);
+    for id in changed {
+        let mut current = Some(*id);
+        while let Some(id) = current.filter(|id| !id.is_nil()) {
+            if !dirty.insert(id) {
+                // Its ancestors went in with it.
+                break;
+            }
+            current = tree.get_raw(&id).and_then(|shape| shape.parent_id);
+        }
+    }
+    dirty
+}
+
+/// Finds, in an old display list, the ranges of the shapes listed directly
+/// inside one span: a container's children and mask, or the roots.
+///
+/// Children mostly keep their order between builds, so `take` first tries the
+/// next header in the span. Only on a miss does it index all of them.
+struct OldRanges<'a> {
+    old: &'a [DisplayListItem],
+    span: ItemRange,
+    /// Where the next header is expected.
+    next: usize,
+    index: Option<HashMap<Uuid, ItemRange>>,
+}
+
+impl<'a> OldRanges<'a> {
+    fn new(old: &'a [DisplayListItem], span: ItemRange) -> Self {
+        let next = span.start;
+        Self {
+            old,
+            span,
+            next,
+            index: None,
+        }
+    }
+
+    /// The first header at or after `from`, with its range. Items between two
+    /// ranges belong to the container itself and are stepped over.
+    fn header_from(&self, from: usize) -> Option<(Uuid, ItemRange)> {
+        (from..self.span.end).find_map(|i| match self.old[i] {
+            DisplayListItem::Cull { id, len, .. } => Some((id, i..i + 1 + len as usize)),
+            _ => None,
+        })
+    }
+
+    /// The old range of `id`, if it was listed directly inside the span.
+    fn take(&mut self, id: Uuid) -> Option<ItemRange> {
+        if self.index.is_none() {
+            let (next_id, range) = self.header_from(self.next)?;
+            if next_id == id {
+                self.next = range.end;
+                return Some(range);
+            }
+            let mut index = HashMap::new();
+            let mut from = self.span.start;
+            while let Some((id, range)) = self.header_from(from) {
+                from = range.end;
+                index.insert(id, range);
+            }
+            self.index = Some(index);
+        }
+        self.index.as_ref()?.get(&id).cloned()
+    }
+}
+
+/// Builds a display list, reusing the ranges of an older one. See
+/// `RenderState::build_displaylist`.
+struct DisplayListBuilder<'a> {
+    tree: ShapesPoolRef<'a>,
+    old: &'a [DisplayListItem],
+    /// Shapes to list afresh: the changed ones and all their ancestors.
+    dirty: HashSet<Uuid>,
+    cmds: Vec<DisplayListItem>,
+}
+
+impl DisplayListBuilder<'_> {
+    /// Lists `id` and its subtree. `old_range` is where the old list holds the
+    /// shape, when it was listed there under the same parent.
+    fn visit(&mut self, id: Uuid, mask: bool, old_range: Option<ItemRange>) {
+        let (tree, old) = (self.tree, self.old);
+        let header = self.cmds.len();
+
+        let mut old_children = match old_range {
+            // Nothing under this shape changed: its old items still stand.
+            Some(range) if !self.dirty.contains(&id) => {
+                let len = (range.len() - 1) as u32;
+                self.cmds.extend_from_slice(&old[range]);
+                // It may have become its group's mask, or stopped being it.
+                self.cmds[header] = DisplayListItem::Cull { id, len, mask };
+                return;
+            }
+            Some(range) => OldRanges::new(old, range.start + 1..range.end),
+            None => OldRanges::new(old, 0..0),
+        };
+
+        let shape = tree.get(&id).unwrap();
+
+        // The header's `len` is patched once the shape's range is complete.
+        self.cmds.push(DisplayListItem::Cull { id, len: 0, mask });
+
+        if matches!(shape.shape_type, Type::Frame(_) | Type::Group(_)) {
+            self.cmds.push(DisplayListItem::Open { id });
+        }
+
+        // Text paints its own shadows, and a masked group's ride on its
+        // layer filter.
+        let has_drop_shadows = !matches!(shape.shape_type, Type::Text(_))
+            && !shape.is_masked_group()
+            && shape.drop_shadows_visible().next().is_some();
+        let has_frame_blur = shape.frame_clip_layer_blur().is_some();
+
+        if has_drop_shadows && has_frame_blur {
+            self.cmds.push(DisplayListItem::DropShadow { id });
+        }
+        if shape.visible_background_blur().is_some() {
+            self.cmds.push(DisplayListItem::BackgroundBlur { id });
+        }
+        if has_drop_shadows && !has_frame_blur {
+            self.cmds.push(DisplayListItem::DropShadow { id });
+        }
+
+        if shape.is_masked_group() {
+            self.cmds.push(DisplayListItem::SaveLayer {
+                alpha: 1.,
+                blend: skia::BlendMode::SrcOver,
+                filter: LayerFilter::MaskedGroup(id),
+            });
+        }
+
+        if shape.needs_layer() {
+            self.cmds.push(DisplayListItem::SaveLayer {
+                alpha: shape.opacity,
+                blend: shape.blend_mode().into(),
+                filter: if has_frame_blur {
+                    LayerFilter::FrameBlur(id)
+                } else {
+                    LayerFilter::None
+                },
+            });
+        }
+
+        self.cmds.push(DisplayListItem::Shape { id });
+
+        if matches!(shape.shape_type, Type::Frame(_) | Type::Group(_)) {
+            if shape.clip() {
+                self.cmds.push(DisplayListItem::SaveClip(id));
+            }
+            for child in children_paint_order(tree, shape) {
+                let old_range = old_children.take(child);
+                self.visit(child, false, old_range);
+            }
+            if let Some(mask_id) = shape.mask_id() {
+                self.cmds.push(DisplayListItem::SaveLayer {
+                    alpha: 1.0,
+                    blend: skia::BlendMode::DstIn,
+                    filter: LayerFilter::None,
+                });
+                let old_range = old_children.take(mask_id);
+                self.visit(mask_id, true, old_range);
+                self.cmds.push(DisplayListItem::Restore);
+            }
+
+            if shape.clip() {
+                self.cmds.push(DisplayListItem::Restore);
+            }
+
+            if shape.clip()
+                || (matches!(shape.shape_type, Type::Frame(_)) && shape.has_inner_stroke())
+            {
+                self.cmds.push(DisplayListItem::Stroke { id });
+            }
+        }
+
+        if shape.needs_layer() {
+            self.cmds.push(DisplayListItem::Restore);
+        }
+
+        if shape.is_masked_group() {
+            self.cmds.push(DisplayListItem::Restore);
+        }
+
+        if matches!(shape.shape_type, Type::Frame(_) | Type::Group(_)) {
+            self.cmds.push(DisplayListItem::Close);
+        }
+
+        let len = (self.cmds.len() - header - 1) as u32;
+        self.cmds[header] = DisplayListItem::Cull { id, len, mask };
+    }
+}
+
 /// Whether this `render_shape_exit` pass closes the shape's focus scope. A
 /// masked group keeps it open across the mask pass.
 fn exit_closes_focus_scope(element: &Shape, visited_mask: bool) -> bool {
@@ -444,8 +688,16 @@ pub(crate) struct RenderState {
     pub background_color: skia::Color,
     // Stack of nodes pending to be rendered.
     pending_nodes: Vec<NodeRenderState>,
+    /// Kept from one render to the next: see `update_displaylist`.
     displaylist: Vec<DisplayListItem>,
     cur_displaylistitem: usize,
+    /// The roots the display list was built for, in paint order.
+    displaylist_roots: Vec<Uuid>,
+    /// Shapes whose items may have changed since the display list was built.
+    displaylist_dirty: HashSet<Uuid>,
+    /// Whether every change since the display list was built is in
+    /// `displaylist_dirty`. When false, the next build lists everything.
+    displaylist_valid: bool,
     pub current_tile: Option<tiles::Tile>,
     pub render_area: Rect,
     // render_area expanded by surface margins — used for visibility checks so that
@@ -684,6 +936,9 @@ impl RenderState {
             pending_nodes: vec![],
             displaylist: vec![],
             cur_displaylistitem: 0,
+            displaylist_roots: vec![],
+            displaylist_dirty: HashSet::default(),
+            displaylist_valid: false,
             current_tile: None,
             render_area: Rect::new_empty(),
             render_area_with_margins: Rect::new_empty(),
@@ -2605,7 +2860,13 @@ impl RenderState {
         let root_ids = Self::render_root_ids(base_object, tree)?;
         let paint_roots: Vec<Uuid> = root_ids.iter().rev().copied().collect();
         let focus_root_ids = Self::focus_roots(tree, &self.focus_mode, &paint_roots);
-        self.displaylist = self.build_displaylist(tree, &focus_root_ids);
+        // The sync path still walks the tree and never replays the list.
+        if !sync_render {
+            // A render of a single shape is a one-off, maybe of another tree:
+            // its list is neither built from the kept one nor kept itself.
+            let keep = base_object.is_none();
+            self.update_displaylist(tree, &focus_root_ids, keep);
+        }
         self.cur_displaylistitem = self.displaylist.len();
 
         #[allow(unused)]
@@ -3929,6 +4190,50 @@ impl RenderState {
         Ok(true)
     }
 
+    /// Whether replay skips a shape's whole range on the current tile: the
+    /// viewer filter, then `shape_is_culled` against the tile. `group_reach`
+    /// widens the tile by how far effects around the shape can sample.
+    fn culls_shape(&self, tree: ShapesPoolRef, id: &Uuid, mask: bool) -> bool {
+        let Some(shape) = tree.get(id) else {
+            // The shape isn't available yet (likely still streaming in from WASM).
+            // Skip it for this pass; a subsequent render will pick it up once present.
+            return true;
+        };
+        if !self.shape_visible_for_viewer_layer(id, tree) {
+            return true;
+        }
+        let area = match self.group_reach.last() {
+            Some(&reach) => self.render_area.with_outset((reach, reach)),
+            None => self.render_area,
+        };
+        shape_is_culled(shape, tree, mask, area, self.get_scale())
+    }
+
+    /// Builds a layer's Skia filter for the current scale and render mode.
+    /// Layers are opened on a canvas with an identity matrix, so radii are
+    /// scaled to device px here.
+    fn layer_image_filter(
+        &self,
+        tree: ShapesPoolRef,
+        filter: LayerFilter,
+    ) -> Option<skia::ImageFilter> {
+        match filter {
+            LayerFilter::None => None,
+            // Skip frame-level blur in fast mode (pan/zoom).
+            LayerFilter::FrameBlur(_) if self.options.is_fast_mode() => None,
+            LayerFilter::FrameBlur(id) => {
+                let blur = tree.get(&id)?.frame_clip_layer_blur()?;
+                let sigma = radius_to_sigma(blur.value * self.get_scale());
+                skia::image_filters::blur((sigma, sigma), None, None, None)
+            }
+            LayerFilter::MaskedGroup(id) => tree.get(&id)?.masked_group_layer_filter(
+                self.get_scale(),
+                self.should_skip_drop_shadows(),
+                self.options.is_fast_mode(),
+            ),
+        }
+    }
+
     pub fn render_displaylistitem(
         &mut self,
         tree: ShapesPoolRef,
@@ -3936,6 +4241,8 @@ impl RenderState {
         cmd: DisplayListItem,
     ) {
         match cmd {
+            // The replay loop reads the header and skips the range itself.
+            DisplayListItem::Cull { .. } => {}
             DisplayListItem::Shape { id } => {
                 let Some(element) = tree.get(&id) else {
                     // The shape isn't available yet (likely still streaming in from WASM).
@@ -4017,7 +4324,7 @@ impl RenderState {
                 let mut paint = skia::Paint::default();
                 paint.set_alpha_f(alpha);
                 paint.set_blend_mode(blend);
-                if let Some(filter) = filter {
+                if let Some(filter) = self.layer_image_filter(tree, filter) {
                     paint.set_image_filter(filter);
                 }
                 let layer_rec = skia::canvas::SaveLayerRec::default().paint(&paint);
@@ -4028,7 +4335,9 @@ impl RenderState {
             }
             DisplayListItem::DropShadow { id } => {
                 let Some(element) = tree.get(&id) else { return };
-                if let Ok(_) = self.render_element_drop_shadows_and_composite(
+                // Returns false, having drawn nothing, in fast mode, at
+                // overview zooms and when no shadow is big enough to see.
+                if let Ok(true) = self.render_element_drop_shadows_and_composite(
                     element,
                     tree,
                     &mut None,
@@ -4518,118 +4827,75 @@ impl RenderState {
         Ok((is_empty, false))
     }
 
-    fn build_displaylist(&self, tree: ShapesPoolRef, root_ids: &Vec<Uuid>) -> Vec<DisplayListItem> {
-        let mut cmds: Vec<DisplayListItem> = vec![];
-
-        fn visit(
-            state: &RenderState,
-            tree: ShapesPoolRef,
-            cmds: &mut Vec<DisplayListItem>,
-            id: Uuid,
-        ) {
-            let shape = tree.get(&id).unwrap();
-
-            if matches!(shape.shape_type, Type::Frame(_) | Type::Group(_)) {
-                cmds.push(DisplayListItem::Open { id });
-            }
-
-            // TODO: Untie displaylist from state.get_scale() and move commands to document space. so zooming only requires rerasterisation
-            let draw_shadows = !state.should_skip_drop_shadows()
-                && !matches!(shape.shape_type, Type::Text(_))
-                && !shape.is_masked_group()
-                && shape.drop_shadows_visible().any(|s| {
-                    s.is_perceptible_at_scale_for(state.get_scale(), shape.is_recursive())
-                });
-
-            if draw_shadows && RenderState::frame_clip_layer_blur(shape).is_some() {
-                cmds.push(DisplayListItem::DropShadow { id });
-            }
-            if shape.visible_background_blur().is_some() {
-                cmds.push(DisplayListItem::BackgroundBlur { id });
-            }
-            if draw_shadows && RenderState::frame_clip_layer_blur(shape).is_none() {
-                cmds.push(DisplayListItem::DropShadow { id });
-            }
-
-            if shape.is_masked_group() {
-                cmds.push(DisplayListItem::SaveLayer {
-                    alpha: 1.,
-                    blend: skia::BlendMode::SrcOver,
-                    filter: shape.masked_group_layer_filter(
-                        state.get_scale(),
-                        state.should_skip_drop_shadows(),
-                        state.options.is_fast_mode(),
-                    ),
-                });
-            }
-
-            if shape.needs_layer() {
-                let mut filter: Option<skia::ImageFilter> = None;
-                // Skip frame-level blur in fast mode (pan/zoom).
-                if !state.options.is_fast_mode() {
-                    if let Some(frame_blur) = RenderState::frame_clip_layer_blur(shape) {
-                        let scale = state.get_scale();
-                        let sigma = radius_to_sigma(frame_blur.value * scale);
-                        if let Some(f) = skia::image_filters::blur((sigma, sigma), None, None, None)
-                        {
-                            filter = Some(f);
-                        }
-                    }
-                }
-                cmds.push(DisplayListItem::SaveLayer {
-                    alpha: shape.opacity,
-                    blend: shape.blend_mode().into(),
-                    filter: filter,
-                });
-            }
-
-            cmds.push(DisplayListItem::Shape { id });
-
-            if matches!(shape.shape_type, Type::Frame(_) | Type::Group(_)) {
-                if shape.clip() {
-                    cmds.push(DisplayListItem::SaveClip(id));
-                }
-                for child in children_paint_order(tree, shape) {
-                    visit(state, tree, cmds, child);
-                }
-                if let Some(mask_id) = shape.mask_id() {
-                    cmds.push(DisplayListItem::SaveLayer {
-                        alpha: 1.0,
-                        blend: skia::BlendMode::DstIn,
-                        filter: None,
-                    });
-                    visit(state, tree, cmds, mask_id);
-                    cmds.push(DisplayListItem::Restore);
-                }
-
-                if shape.clip() {
-                    cmds.push(DisplayListItem::Restore);
-                }
-
-                if shape.clip()
-                    || (matches!(shape.shape_type, Type::Frame(_)) && shape.has_inner_stroke())
-                {
-                    cmds.push(DisplayListItem::Stroke { id });
-                }
-            }
-
-            if shape.needs_layer() {
-                cmds.push(DisplayListItem::Restore);
-            }
-
-            if shape.is_masked_group() {
-                cmds.push(DisplayListItem::Restore);
-            }
-
-            if matches!(shape.shape_type, Type::Frame(_) | Type::Group(_)) {
-                cmds.push(DisplayListItem::Close);
-            }
-        }
-
+    /// Lists what each root's subtree paints, in paint order. The list reads
+    /// only the tree: it holds no geometry, and nothing in it depends on the
+    /// scale or the render mode. Replay decides those.
+    ///
+    /// `old` is the list of an earlier build and `changed` the shapes changed
+    /// since. Those shapes and their ancestors are listed afresh. Every other
+    /// shape that is still under the same parent keeps its old range, copied
+    /// whole. With an empty `old`, everything is listed afresh.
+    fn build_displaylist(
+        tree: ShapesPoolRef,
+        root_ids: &[Uuid],
+        old: &[DisplayListItem],
+        changed: &HashSet<Uuid>,
+    ) -> Vec<DisplayListItem> {
+        let mut builder = DisplayListBuilder {
+            tree,
+            old,
+            dirty: dirty_with_ancestors(tree, changed),
+            cmds: Vec::with_capacity(old.len()),
+        };
+        let mut old_roots = OldRanges::new(old, 0..old.len());
         for &root_id in root_ids {
-            visit(self, tree, &mut cmds, root_id);
+            let old_range = old_roots.take(root_id);
+            builder.visit(root_id, false, old_range);
         }
-        return cmds;
+        builder.cmds
+    }
+
+    /// Brings the display list up to date for a render of `root_ids`.
+    ///
+    /// The list is kept between renders. With nothing changed it is left as
+    /// it is. Otherwise the changed shapes and their ancestors are listed
+    /// afresh and every other range is copied from the old list.
+    ///
+    /// With `keep` false the list is built from nothing and the next build
+    /// starts from nothing too.
+    fn update_displaylist(&mut self, tree: ShapesPoolRef, root_ids: &[Uuid], keep: bool) {
+        if !keep {
+            self.invalidate_displaylist();
+        }
+        if self.displaylist_valid
+            && self.displaylist_dirty.is_empty()
+            && self.displaylist_roots == root_ids
+        {
+            return;
+        }
+        let old = if self.displaylist_valid {
+            std::mem::take(&mut self.displaylist)
+        } else {
+            Vec::new()
+        };
+        self.displaylist = Self::build_displaylist(tree, root_ids, &old, &self.displaylist_dirty);
+        self.displaylist_roots.clear();
+        self.displaylist_roots.extend_from_slice(root_ids);
+        self.displaylist_dirty.clear();
+        self.displaylist_valid = keep;
+    }
+
+    /// Records that the items of `id` may have changed: its own, or the order
+    /// and set of its children. The next build lists it afresh.
+    pub fn mark_displaylist_dirty(&mut self, id: Uuid) {
+        self.displaylist_dirty.insert(id);
+    }
+
+    /// Makes the next build list everything afresh. For changes that are not
+    /// tracked shape by shape: bulk loading, or a swapped or reset pool.
+    pub fn invalidate_displaylist(&mut self) {
+        self.displaylist_valid = false;
+        self.displaylist_dirty.clear();
     }
 
     /// The focused shapes in paint order, as roots. A focused shape inside
@@ -4699,13 +4965,16 @@ impl RenderState {
                     let mut is_empty = true;
                     let mut early_return = false;
                     let mut iteration = 0;
-                    while self.cur_displaylistitem != self.displaylist.len() {
-                        self.render_displaylistitem(
-                            tree,
-                            SurfaceId::Current,
-                            self.displaylist[self.cur_displaylistitem].clone(),
-                        );
+                    while self.cur_displaylistitem < self.displaylist.len() {
+                        let item = self.displaylist[self.cur_displaylistitem];
                         self.cur_displaylistitem += 1;
+                        if let DisplayListItem::Cull { id, len, mask } = item {
+                            if self.culls_shape(tree, &id, mask) {
+                                self.cur_displaylistitem += len as usize;
+                            }
+                        } else {
+                            self.render_displaylistitem(tree, SurfaceId::Current, item);
+                        }
                         // We try to avoid doing too many calls to get_time
                         if allow_stop && self.should_stop_rendering(iteration, timestamp) {
                             is_empty = false;
@@ -5308,7 +5577,17 @@ impl RenderState {
         self.mark_touched_with_prev(uuid, None);
     }
 
+    /// Marks a changed shape: its tiles are repainted and its display list
+    /// items are listed afresh.
     pub fn mark_touched_with_prev(&mut self, uuid: Uuid, prev_extrect: Option<Rect>) {
+        self.mark_displaylist_dirty(uuid);
+        self.mark_repaint_with_prev(uuid, prev_extrect);
+    }
+
+    /// Marks a shape for repaint only. For a shape that still lists the same
+    /// items but paints them elsewhere or in another order, as when its
+    /// parent's children change.
+    pub fn mark_repaint_with_prev(&mut self, uuid: Uuid, prev_extrect: Option<Rect>) {
         if self.touched_ids.insert(uuid) {
             if let Some(rect) = prev_extrect.filter(|r| !r.is_empty()) {
                 self.touched_prev_extrects.insert(uuid, rect);
@@ -5350,8 +5629,11 @@ impl RenderState {
 
 #[cfg(test)]
 mod tests {
+    use super::DisplayListItem as Item;
     use super::*;
-    use crate::shapes::{Frame, Group, Rect as RectType};
+    use crate::shapes::{
+        Frame, Group, Rect as RectType, ShadowStyle, StructureEntry, StructureEntryType,
+    };
     use crate::state::ShapesPool;
 
     fn frame(clip: bool) -> Shape {
@@ -5630,5 +5912,600 @@ mod tests {
         assert!(reach(&pool, touching).expect("larger blur") > small);
         set_blur(&mut pool, blur(1000.0));
         assert_eq!(reach(&pool, touching), Some(128.0));
+    }
+
+    /// Adds a shape at (10, 20)-(110, 120) as the last child of `parent`. It
+    /// does not clip its children: a new `Shape` does, so tests opt in.
+    fn add_shape(pool: &mut ShapesPool, parent: Option<Uuid>, shape_type: Type) -> Uuid {
+        let id = Uuid::new_v4();
+        let shape = pool.add_shape(id);
+        shape.set_shape_type(shape_type);
+        shape.set_selrect(10.0, 20.0, 110.0, 120.0);
+        shape.set_clip(false);
+        if let Some(parent) = parent {
+            shape.set_parent(parent);
+            pool.get_mut(&parent).expect("parent").add_child(id);
+        }
+        id
+    }
+
+    fn frame_type() -> Type {
+        Type::Frame(Frame::default())
+    }
+
+    fn rect_type() -> Type {
+        Type::Rect(RectType::default())
+    }
+
+    fn masked_group_type() -> Type {
+        Type::Group(Group { masked: true })
+    }
+
+    fn drop_shadow(offset: (f32, f32)) -> Shadow {
+        Shadow::new(
+            skia::Color::BLACK,
+            0.0,
+            0.0,
+            offset,
+            ShadowStyle::Drop,
+            false,
+        )
+    }
+
+    fn layer_blur(value: f32) -> Option<Blur> {
+        Some(Blur::new(BlurType::LayerBlur, false, value))
+    }
+
+    fn culled(pool: &ShapesPool, id: &Uuid, mask: bool, area: Rect, scale: f32) -> bool {
+        shape_is_culled(pool.get(id).expect("shape"), pool, mask, area, scale)
+    }
+
+    /// A display list built from nothing.
+    fn build(pool: &ShapesPool, roots: &[Uuid]) -> Vec<Item> {
+        RenderState::build_displaylist(pool, roots, &[], &HashSet::new())
+    }
+
+    /// A display list built from `old`, with `changed` marked as changed.
+    fn rebuild(pool: &ShapesPool, roots: &[Uuid], old: &[Item], changed: &[Uuid]) -> Vec<Item> {
+        let changed = changed.iter().copied().collect();
+        RenderState::build_displaylist(pool, roots, old, &changed)
+    }
+
+    #[test]
+    fn a_leaf_is_listed_as_a_header_and_its_shape() {
+        let mut pool = ShapesPool::new();
+        let leaf = add_shape(&mut pool, None, rect_type());
+
+        assert_eq!(
+            build(&pool, &[leaf]),
+            vec![
+                Item::Cull {
+                    id: leaf,
+                    len: 1,
+                    mask: false
+                },
+                Item::Shape { id: leaf },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_header_spans_the_whole_subtree_of_its_shape() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        pool.get_mut(&board).expect("board").set_clip(true);
+        let first = add_shape(&mut pool, Some(board), rect_type());
+        let second = add_shape(&mut pool, Some(board), rect_type());
+        let leaf = |id| Item::Cull {
+            id,
+            len: 1,
+            mask: false,
+        };
+
+        assert_eq!(
+            build(&pool, &[board]),
+            vec![
+                Item::Cull {
+                    id: board,
+                    len: 10,
+                    mask: false
+                },
+                Item::Open { id: board },
+                Item::Shape { id: board },
+                Item::SaveClip(board),
+                leaf(first),
+                Item::Shape { id: first },
+                leaf(second),
+                Item::Shape { id: second },
+                Item::Restore,
+                Item::Stroke { id: board },
+                Item::Close,
+            ]
+        );
+    }
+
+    /// Replay jumps `len` items from a header it culls. The jump must leave
+    /// the canvas and the nested stacks as it found them.
+    #[test]
+    fn every_header_range_closes_exactly_what_it_opens() {
+        // board (clips, half opacity)
+        //   masked group: mask, content
+        //   rect with a drop shadow
+        //   frame with a layer blur: rect
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        {
+            let shape = pool.get_mut(&board).expect("board");
+            shape.set_clip(true);
+            shape.set_opacity(0.5);
+        }
+        let masked = add_shape(&mut pool, Some(board), masked_group_type());
+        add_shape(&mut pool, Some(masked), rect_type());
+        add_shape(&mut pool, Some(masked), rect_type());
+        let shadowed = add_shape(&mut pool, Some(board), rect_type());
+        pool.get_mut(&shadowed)
+            .expect("rect")
+            .add_shadow(drop_shadow((4.0, 4.0)));
+        let blurred = add_shape(&mut pool, Some(board), frame_type());
+        {
+            let shape = pool.get_mut(&blurred).expect("frame");
+            shape.set_clip(true);
+            shape.set_blur(layer_blur(8.0));
+        }
+        add_shape(&mut pool, Some(blurred), rect_type());
+
+        let list = build(&pool, &[board]);
+
+        let mut headers = 0;
+        for (index, item) in list.iter().enumerate() {
+            let Item::Cull { id, len, .. } = *item else {
+                continue;
+            };
+            headers += 1;
+            let range = &list[index + 1..index + 1 + len as usize];
+            let (mut saves, mut opens) = (0, 0);
+            for item in range {
+                match item {
+                    Item::SaveLayer { .. } | Item::SaveClip(_) => saves += 1,
+                    Item::Restore => saves -= 1,
+                    Item::Open { .. } => opens += 1,
+                    Item::Close => opens -= 1,
+                    _ => {}
+                }
+                assert!(
+                    saves >= 0 && opens >= 0,
+                    "a range closes only what it opened"
+                );
+            }
+            assert_eq!((saves, opens), (0, 0), "the range of {id:?}");
+            assert!(
+                range.contains(&Item::Shape { id }),
+                "a range holds its own shape"
+            );
+        }
+        assert_eq!(headers, 7, "one header for each shape");
+    }
+
+    #[test]
+    fn a_masked_group_lists_its_layers_and_marks_its_mask() {
+        let mut pool = ShapesPool::new();
+        let masked = add_shape(&mut pool, None, masked_group_type());
+        let mask = add_shape(&mut pool, Some(masked), rect_type());
+        let content = add_shape(&mut pool, Some(masked), rect_type());
+        let layer = |blend, filter| Item::SaveLayer {
+            alpha: 1.0,
+            blend,
+            filter,
+        };
+
+        assert_eq!(
+            build(&pool, &[masked]),
+            vec![
+                Item::Cull {
+                    id: masked,
+                    len: 13,
+                    mask: false
+                },
+                Item::Open { id: masked },
+                layer(skia::BlendMode::SrcOver, LayerFilter::MaskedGroup(masked)),
+                layer(skia::BlendMode::SrcOver, LayerFilter::None),
+                Item::Shape { id: masked },
+                Item::Cull {
+                    id: content,
+                    len: 1,
+                    mask: false
+                },
+                Item::Shape { id: content },
+                layer(skia::BlendMode::DstIn, LayerFilter::None),
+                Item::Cull {
+                    id: mask,
+                    len: 1,
+                    mask: true
+                },
+                Item::Shape { id: mask },
+                Item::Restore,
+                Item::Restore,
+                Item::Restore,
+                Item::Close,
+            ]
+        );
+    }
+
+    /// Replay reads the blur's radius, so neither a zoom nor a drag that
+    /// scales the frame's content needs the list built again.
+    #[test]
+    fn a_frame_layer_blur_is_listed_by_its_frame() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        {
+            let shape = pool.get_mut(&board).expect("board");
+            shape.set_clip(true);
+            shape.set_blur(layer_blur(8.0));
+        }
+
+        let list = build(&pool, &[board]);
+
+        assert!(list.contains(&Item::SaveLayer {
+            alpha: 1.0,
+            blend: skia::BlendMode::SrcOver,
+            filter: LayerFilter::FrameBlur(board),
+        }));
+    }
+
+    /// Whether a shadow is big enough to see depends on the zoom, so replay
+    /// decides. The list holds it at every zoom.
+    #[test]
+    fn a_drop_shadow_is_listed_however_small() {
+        let mut pool = ShapesPool::new();
+        let leaf = add_shape(&mut pool, None, rect_type());
+        pool.get_mut(&leaf)
+            .expect("rect")
+            .add_shadow(drop_shadow((0.01, 0.01)));
+
+        assert_eq!(
+            build(&pool, &[leaf]),
+            vec![
+                Item::Cull {
+                    id: leaf,
+                    len: 2,
+                    mask: false
+                },
+                Item::DropShadow { id: leaf },
+                Item::Shape { id: leaf },
+            ]
+        );
+    }
+
+    /// A frame's layer blur must not blur its own drop shadow, so the shadow
+    /// goes before the background blur and the layer. Otherwise it goes after
+    /// the background blur.
+    #[test]
+    fn a_drop_shadow_is_listed_around_the_background_blur() {
+        let background_blur = Some(Blur::new(BlurType::BackgroundBlur, false, 4.0));
+        let mut pool = ShapesPool::new();
+        let plain = add_shape(&mut pool, None, frame_type());
+        let blurred = add_shape(&mut pool, None, frame_type());
+        for id in [plain, blurred] {
+            let shape = pool.get_mut(&id).expect("frame");
+            shape.set_clip(true);
+            shape.add_shadow(drop_shadow((4.0, 4.0)));
+            shape.set_background_blur(background_blur);
+        }
+        pool.get_mut(&blurred)
+            .expect("frame")
+            .set_blur(layer_blur(8.0));
+        let effects = |id| {
+            build(&pool, &[id])
+                .into_iter()
+                .filter(|item| {
+                    matches!(item, Item::DropShadow { .. } | Item::BackgroundBlur { .. })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            effects(plain),
+            vec![
+                Item::BackgroundBlur { id: plain },
+                Item::DropShadow { id: plain }
+            ]
+        );
+        assert_eq!(
+            effects(blurred),
+            vec![
+                Item::DropShadow { id: blurred },
+                Item::BackgroundBlur { id: blurred }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plain_shape_is_culled_by_its_selrect() {
+        let mut pool = ShapesPool::new();
+        let leaf = add_shape(&mut pool, None, rect_type());
+        let touching = Rect::from_ltrb(100.0, 100.0, 200.0, 200.0);
+        let away = Rect::from_ltrb(200.0, 200.0, 300.0, 300.0);
+
+        assert!(!culled(&pool, &leaf, false, touching, 1.0));
+        assert!(culled(&pool, &leaf, false, away, 1.0));
+    }
+
+    #[test]
+    fn a_shape_with_effects_is_culled_by_its_extrect() {
+        let mut pool = ShapesPool::new();
+        let leaf = add_shape(&mut pool, None, rect_type());
+        pool.get_mut(&leaf)
+            .expect("rect")
+            .add_shadow(drop_shadow((200.0, 0.0)));
+        // Right of the selrect, where only the shadow falls.
+        let under_shadow = Rect::from_ltrb(250.0, 20.0, 300.0, 120.0);
+        let away = Rect::from_ltrb(400.0, 20.0, 450.0, 120.0);
+
+        assert!(!culled(&pool, &leaf, false, under_shadow, 1.0));
+        assert!(culled(&pool, &leaf, false, away, 1.0));
+    }
+
+    #[test]
+    fn a_board_is_culled_by_its_extrect_with_overflowing_children() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let child = add_shape(&mut pool, Some(board), rect_type());
+        pool.get_mut(&child)
+            .expect("child")
+            .set_selrect(500.0, 500.0, 600.0, 600.0);
+        let over_child = Rect::from_ltrb(450.0, 450.0, 650.0, 650.0);
+        let away = Rect::from_ltrb(700.0, 700.0, 800.0, 800.0);
+
+        assert!(!culled(&pool, &board, false, over_child, 1.0));
+        assert!(culled(&pool, &board, false, away, 1.0));
+    }
+
+    #[test]
+    fn a_hidden_shape_is_culled_wherever_it_is() {
+        let mut pool = ShapesPool::new();
+        let leaf = add_shape(&mut pool, None, rect_type());
+        let touching = Rect::from_ltrb(0.0, 0.0, 200.0, 200.0);
+        assert!(!culled(&pool, &leaf, false, touching, 1.0));
+
+        pool.get_mut(&leaf).expect("rect").set_hidden(true);
+
+        assert!(culled(&pool, &leaf, false, touching, 1.0));
+    }
+
+    #[test]
+    fn a_shape_too_small_to_see_is_culled() {
+        let mut pool = ShapesPool::new();
+        let leaf = add_shape(&mut pool, None, rect_type());
+        let touching = Rect::from_ltrb(0.0, 0.0, 200.0, 200.0);
+
+        // 100 document px wide: 10 device px at 0.1, 1 device px at 0.01.
+        assert!(!culled(&pool, &leaf, false, touching, 0.1));
+        assert!(culled(&pool, &leaf, false, touching, 0.01));
+    }
+
+    /// The mask shapes the whole group, so it is drawn even where it misses
+    /// the tile or is too small to see.
+    #[test]
+    fn a_mask_is_only_culled_when_hidden() {
+        let mut pool = ShapesPool::new();
+        let mask = add_shape(&mut pool, None, rect_type());
+        let away = Rect::from_ltrb(200.0, 200.0, 300.0, 300.0);
+
+        assert!(!culled(&pool, &mask, true, away, 1.0));
+        assert!(!culled(&pool, &mask, true, away, 0.01));
+
+        pool.get_mut(&mask).expect("mask").set_hidden(true);
+
+        assert!(culled(&pool, &mask, true, away, 1.0));
+    }
+
+    fn add_drop_shadow(pool: &mut ShapesPool, id: &Uuid) {
+        pool.get_mut(id)
+            .expect("shape")
+            .add_shadow(drop_shadow((4.0, 4.0)));
+    }
+
+    fn set_children(pool: &mut ShapesPool, parent: &Uuid, children: &[Uuid]) {
+        pool.get_mut(parent).expect("parent").children = children.to_vec();
+        for child in children {
+            pool.get_mut(child).expect("child").set_parent(*parent);
+        }
+    }
+
+    #[test]
+    fn a_rebuild_with_nothing_changed_gives_the_old_list() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let group = add_shape(&mut pool, Some(board), masked_group_type());
+        add_shape(&mut pool, Some(group), rect_type());
+        add_shape(&mut pool, Some(group), rect_type());
+        let leaf = add_shape(&mut pool, None, rect_type());
+        let old = build(&pool, &[board, leaf]);
+
+        assert_eq!(rebuild(&pool, &[board, leaf], &old, &[]), old);
+    }
+
+    /// A rebuild reads a shape again only when told it changed. The rest of
+    /// the old list is copied, which is the point of keeping it.
+    #[test]
+    fn a_shape_not_marked_as_changed_keeps_its_old_range() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let leaf = add_shape(&mut pool, Some(board), rect_type());
+        let old = build(&pool, &[board]);
+
+        add_drop_shadow(&mut pool, &leaf);
+
+        assert_eq!(rebuild(&pool, &[board], &old, &[]), old);
+        assert_ne!(build(&pool, &[board]), old);
+    }
+
+    #[test]
+    fn a_changed_shape_is_listed_afresh_and_its_siblings_are_copied() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let first = add_shape(&mut pool, Some(board), rect_type());
+        let second = add_shape(&mut pool, Some(board), rect_type());
+        let old = build(&pool, &[board]);
+
+        add_drop_shadow(&mut pool, &first);
+        add_drop_shadow(&mut pool, &second);
+        let list = rebuild(&pool, &[board], &old, &[first]);
+
+        assert!(list.contains(&Item::DropShadow { id: first }));
+        assert!(
+            !list.contains(&Item::DropShadow { id: second }),
+            "the sibling was not marked, so its old range is copied"
+        );
+    }
+
+    /// Only the changed shape is marked. The rebuild has to find its way down
+    /// to it through ancestors that are not marked themselves.
+    #[test]
+    fn a_change_deep_in_the_tree_is_reached_through_its_ancestors() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let other = add_shape(&mut pool, None, frame_type());
+        let inner = add_shape(&mut pool, Some(board), frame_type());
+        let leaf = add_shape(&mut pool, Some(inner), rect_type());
+        add_shape(&mut pool, Some(other), rect_type());
+        let roots = [board, other];
+        let old = build(&pool, &roots);
+
+        add_drop_shadow(&mut pool, &leaf);
+
+        assert_eq!(rebuild(&pool, &roots, &old, &[leaf]), build(&pool, &roots));
+    }
+
+    #[test]
+    fn a_parent_marked_as_changed_lists_its_children_in_their_new_order() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let first = add_shape(&mut pool, Some(board), rect_type());
+        let second = add_shape(&mut pool, Some(board), frame_type());
+        let third = add_shape(&mut pool, Some(board), rect_type());
+        add_shape(&mut pool, Some(second), rect_type());
+        let old = build(&pool, &[board]);
+
+        // `first` goes, a new shape comes in, and the rest swap places.
+        let added = add_shape(&mut pool, None, rect_type());
+        set_children(&mut pool, &board, &[third, added, second]);
+        let list = rebuild(&pool, &[board], &old, &[board]);
+
+        assert_eq!(list, build(&pool, &[board]));
+        assert!(!list.contains(&Item::Shape { id: first }));
+    }
+
+    #[test]
+    fn a_shape_moved_to_another_parent_is_listed_there_only() {
+        let mut pool = ShapesPool::new();
+        let from = add_shape(&mut pool, None, frame_type());
+        let to = add_shape(&mut pool, None, frame_type());
+        let moved = add_shape(&mut pool, Some(from), frame_type());
+        add_shape(&mut pool, Some(moved), rect_type());
+        add_shape(&mut pool, Some(to), rect_type());
+        let roots = [from, to];
+        let old = build(&pool, &roots);
+
+        let stays = pool.get(&to).expect("board").children.clone();
+        set_children(&mut pool, &from, &[]);
+        set_children(&mut pool, &to, &[stays[0], moved]);
+        let list = rebuild(&pool, &roots, &old, &[from, to]);
+
+        assert_eq!(list, build(&pool, &roots));
+        let listed = list
+            .iter()
+            .filter(|item| **item == Item::Shape { id: moved })
+            .count();
+        assert_eq!(listed, 1);
+    }
+
+    /// The first child of a masked group is its mask. Whether a child is the
+    /// mask is the parent's business, so a copied range takes the new flag.
+    #[test]
+    fn a_copied_range_takes_its_new_mask_flag() {
+        let mut pool = ShapesPool::new();
+        let group = add_shape(&mut pool, None, Type::Group(Group { masked: false }));
+        let first = add_shape(&mut pool, Some(group), rect_type());
+        add_shape(&mut pool, Some(group), rect_type());
+        let old = build(&pool, &[group]);
+
+        pool.get_mut(&group)
+            .expect("group")
+            .set_shape_type(masked_group_type());
+        let list = rebuild(&pool, &[group], &old, &[group]);
+
+        assert_eq!(list, build(&pool, &[group]));
+        assert!(list.contains(&Item::Cull {
+            id: first,
+            len: 1,
+            mask: true
+        }));
+    }
+
+    #[test]
+    fn new_roots_keep_the_ranges_of_the_old_roots_among_them() {
+        let mut pool = ShapesPool::new();
+        let dropped = add_shape(&mut pool, None, frame_type());
+        let kept = add_shape(&mut pool, None, frame_type());
+        let leaf = add_shape(&mut pool, Some(kept), rect_type());
+        add_shape(&mut pool, Some(dropped), rect_type());
+        let old = build(&pool, &[dropped, kept]);
+
+        let added = add_shape(&mut pool, None, rect_type());
+        add_drop_shadow(&mut pool, &leaf);
+        let list = rebuild(&pool, &[added, kept], &old, &[]);
+
+        assert!(!list.contains(&Item::Shape { id: dropped }));
+        assert!(list.contains(&Item::Shape { id: added }));
+        assert!(
+            !list.contains(&Item::DropShadow { id: leaf }),
+            "the kept root was not marked, so its old range is copied"
+        );
+    }
+
+    /// A reparent preview moves a child with structure modifiers alone: the
+    /// committed children stay as they were. Both parents are marked when the
+    /// preview is set, and again when it is cleaned.
+    #[test]
+    fn a_reparent_preview_is_listed_and_then_taken_back() {
+        let mut pool = ShapesPool::new();
+        let from = add_shape(&mut pool, None, frame_type());
+        let to = add_shape(&mut pool, None, frame_type());
+        let moved = add_shape(&mut pool, Some(from), rect_type());
+        add_shape(&mut pool, Some(to), rect_type());
+        let roots = [from, to];
+        let committed = build(&pool, &roots);
+
+        let entry = |entry_type, parent| StructureEntry::new(entry_type, 0, parent, moved, 0.0);
+        pool.set_structure(HashMap::from([
+            (from, vec![entry(StructureEntryType::RemoveChild, from)]),
+            (to, vec![entry(StructureEntryType::AddChild, to)]),
+        ]));
+        let parents = pool.structure_ids();
+        let preview = rebuild(&pool, &roots, &committed, &parents);
+
+        assert_eq!(preview, build(&pool, &roots));
+        assert_ne!(preview, committed);
+
+        pool.clean_all();
+
+        assert_eq!(rebuild(&pool, &roots, &preview, &parents), committed);
+    }
+
+    #[test]
+    fn a_changed_shape_marks_every_ancestor_up_to_the_page() {
+        let mut pool = ShapesPool::new();
+        let page = Uuid::nil();
+        pool.add_shape(page);
+        let board = add_shape(&mut pool, Some(page), frame_type());
+        let inner = add_shape(&mut pool, Some(board), frame_type());
+        let leaf = add_shape(&mut pool, Some(inner), rect_type());
+        let sibling = add_shape(&mut pool, Some(board), rect_type());
+
+        let dirty = dirty_with_ancestors(&pool, &HashSet::from([leaf]));
+
+        assert_eq!(dirty, HashSet::from([leaf, inner, board]));
+        assert!(!dirty.contains(&sibling));
     }
 }

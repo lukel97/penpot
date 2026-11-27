@@ -699,7 +699,14 @@ pub extern "C" fn set_structure_modifiers() -> Result<()> {
             state.shapes.set_scale_content(scale_content);
         }
         if !structure.is_empty() {
+            // A structure modifier rewrites its parent's children, so the
+            // parents that lose one and those that gain one are listed afresh.
+            let mut parents = state.shapes.structure_ids();
+            parents.extend(structure.keys().copied());
             state.shapes.set_structure(structure);
+            for parent in parents {
+                state.mark_displaylist_dirty(parent);
+            }
         }
     });
 
@@ -712,6 +719,10 @@ pub extern "C" fn set_structure_modifiers() -> Result<()> {
 pub extern "C" fn clean_modifiers() -> Result<()> {
     with_state!(state, {
         let render_state = get_render_state();
+        // Their children go back to the committed ones.
+        for parent in state.shapes.structure_ids() {
+            render_state.mark_displaylist_dirty(parent);
+        }
         let prev_modifier_ids = state.shapes.clean_all();
         // Skip the tile-cache cleanup during interactive transform: the
         // per-rAF `rebuild_modifier_tiles` in `render()` already evicts

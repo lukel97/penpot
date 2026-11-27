@@ -54,6 +54,7 @@ impl State {
             ));
         }
         self.saved_shapes = Some(std::mem::take(&mut self.shapes));
+        self.invalidate_displaylist();
         Ok(())
     }
 
@@ -63,6 +64,7 @@ impl State {
         self.shapes = self.saved_shapes.take().ok_or(Error::CriticalError(
             "Tried to end temp objects but not content to be restored is present".to_string(),
         ))?;
+        self.invalidate_displaylist();
         Ok(())
     }
 
@@ -217,6 +219,7 @@ impl State {
 
     pub fn init_shapes_pool(&mut self, capacity: usize) {
         self.shapes.initialize(capacity);
+        self.invalidate_displaylist();
     }
 
     pub fn use_shape(&mut self, id: Uuid) {
@@ -399,8 +402,10 @@ impl State {
             (id, deleted)
         };
 
+        // The children repaint, but each still lists the same items: only the
+        // parent, which lists them in order, has to be listed afresh.
         for id in &entries {
-            self.touch_shape(*id);
+            self.touch_shape_with(*id, false);
             if let Some(children_shape) = self.shapes.get_mut(id) {
                 children_shape.set_deleted(false);
             }
@@ -408,8 +413,10 @@ impl State {
 
         for id in deleted {
             self.delete_shape_children(parent_id, id);
-            self.touch_shape(id);
+            self.touch_shape_with(id, false);
         }
+
+        self.mark_displaylist_dirty(parent_id);
 
         Ok(())
     }
@@ -421,14 +428,49 @@ impl State {
     }
 
     pub fn touch_shape(&mut self, id: Uuid) {
+        self.touch_shape_with(id, true);
+    }
+
+    /// Invalidates what depends on a changed shape: ancestor extrects, cached
+    /// tiles and, with `relist`, the shape's display list items.
+    fn touch_shape_with(&mut self, id: Uuid, relist: bool) {
         self.shapes.invalidate_ancestors_extrect(&id);
-        if self.loading || !has_render_state() {
+        if !has_render_state() {
+            return;
+        }
+        if self.loading {
+            // Bulk loading doesn't track shapes one by one.
+            get_render_state().invalidate_displaylist();
             return;
         }
         let prev = self
             .shapes
             .get(&id)
             .map(|shape| shape.extrect(&self.shapes, 1.0));
-        get_render_state().mark_touched_with_prev(id, prev);
+        let render_state = get_render_state();
+        if relist {
+            render_state.mark_touched_with_prev(id, prev);
+        } else {
+            render_state.mark_repaint_with_prev(id, prev);
+        }
+    }
+
+    /// Records that the display list items of `id` may have changed.
+    pub fn mark_displaylist_dirty(&mut self, id: Uuid) {
+        if !has_render_state() {
+            return;
+        }
+        if self.loading {
+            get_render_state().invalidate_displaylist();
+        } else {
+            get_render_state().mark_displaylist_dirty(id);
+        }
+    }
+
+    /// Makes the next display list build start from nothing.
+    fn invalidate_displaylist(&self) {
+        if has_render_state() {
+            get_render_state().invalidate_displaylist();
+        }
     }
 }
