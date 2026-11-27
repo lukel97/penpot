@@ -870,8 +870,8 @@
 
              with-target-frames
              (fn [excluded]
-               (vary-meta objects assoc ::ctst/index-frames
-                          (into [] (remove #(contains? excluded (:id %))) frames)))
+               (ctst/with-frames-index objects
+                 (into [] (remove #(contains? excluded (:id %))) frames)))
 
              target-objects
              (with-target-frames exclude-frames)

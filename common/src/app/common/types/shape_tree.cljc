@@ -312,14 +312,131 @@
    (when-let [frame (get-frame-by-position objects position options)]
      (dm/get-prop frame :id))))
 
+(def ^:private frame-bounds-margin
+  "Margin added around each box of a frames index, so that rounding in
+  the polygon test of `gsh/has-point?` never places a hit outside it."
+  1)
+
+(defn- get-frame-bounds
+  "Returns `[x1 y1 x2 y2]`, a box that holds every point where
+  `gsh/has-point?` can be true for `frame`, or nil when the frame has
+  non-finite geometry. It covers both the frame's rect, which unrotated
+  frames are tested against, and its `:points`, which rotated frames
+  are tested against."
+  [frame]
+  (let [x      (dm/get-prop frame :x)
+        y      (dm/get-prop frame :y)
+        width  (dm/get-prop frame :width)
+        height (dm/get-prop frame :height)]
+    (when (and ^boolean (mth/finite? x)
+               ^boolean (mth/finite? y)
+               ^boolean (mth/finite? width)
+               ^boolean (mth/finite? height))
+      (let [x2 (+ x width)
+            y2 (+ y height)]
+        (loop [points (seq (dm/get-prop frame :points))
+               min-x  (min x x2)
+               min-y  (min y y2)
+               max-x  (max x x2)
+               max-y  (max y y2)]
+          (if (nil? points)
+            [(- min-x frame-bounds-margin)
+             (- min-y frame-bounds-margin)
+             (+ max-x frame-bounds-margin)
+             (+ max-y frame-bounds-margin)]
+            (let [point (first points)
+                  px    (dm/get-prop point :x)
+                  py    (dm/get-prop point :y)]
+              (when (and ^boolean (mth/finite? px)
+                         ^boolean (mth/finite? py))
+                (recur (next points)
+                       (min min-x px)
+                       (min min-y py)
+                       (max max-x px)
+                       (max max-y py))))))))))
+
+(defn- make-frames-bounds
+  "Returns a flat array with the box of each frame, as four numbers per
+  frame. A frame with no box gets an infinite one, so lookups always
+  test it."
+  [frames]
+  (let [bounds #?(:clj (double-array (* 4 (count frames)))
+                  :cljs (js/Float64Array. (* 4 (count frames))))]
+    (loop [frames (seq frames)
+           offset 0]
+      (if (nil? frames)
+        bounds
+        (let [[x1 y1 x2 y2] (or (get-frame-bounds (first frames))
+                                [##-Inf ##-Inf ##Inf ##Inf])]
+          (aset bounds offset (double x1))
+          (aset bounds (+ offset 1) (double y1))
+          (aset bounds (+ offset 2) (double x2))
+          (aset bounds (+ offset 3) (double y2))
+          (recur (next frames) (+ offset 4)))))))
+
+(defn with-frames-index
+  "Returns `objects` with an index that limits the frames found by
+  `get-frames` to `frames` and makes `get-frames-by-position` and
+  `top-nested-frame` cheap, for code that looks up frames many times
+  over the same objects (e.g. on every pointer move of a drag). The
+  index keeps the box of each frame, built on the first lookup, so a
+  lookup only runs the exact tests on the frames whose box holds the
+  position. The results are the same as without it."
+  [objects frames]
+  (let [frames (vec frames)]
+    (vary-meta objects assoc
+               ::index-frames frames
+               ::frames-index {:frames frames
+                               :bounds (delay (make-frames-bounds frames))})))
+
+(defn- get-frames-index
+  "Returns the index set by `with-frames-index`, unless `::index-frames`
+  has been replaced since."
+  [objects]
+  (let [{:keys [frames] :as index} (-> objects meta ::frames-index)]
+    (when (and (some? index)
+               (identical? frames (-> objects meta ::index-frames)))
+      index)))
+
+(defn- get-indexed-frames-by-position
+  "Returns the frames of `index` at `position`, in index order and not
+  sorted by z-index."
+  [objects {:keys [frames bounds] :as _index} position]
+  (let [#?@(:clj [^doubles bounds @bounds]
+            :cljs [bounds @bounds])
+        px    (dm/get-prop position :x)
+        py    (dm/get-prop position :y)
+        total (count frames)]
+    (loop [i      0
+           result (transient [])]
+      (if (< i total)
+        (let [offset (* 4 i)]
+          (if (and (<= (aget bounds offset) px)
+                   (<= (aget bounds (+ offset 1)) py)
+                   (<= px (aget bounds (+ offset 2)))
+                   (<= py (aget bounds (+ offset 3))))
+            (let [frame (nth frames i)]
+              (recur (inc i)
+                     (cond-> result
+                       (and ^boolean (gsh/has-point? frame position)
+                            ^boolean (not (clipped-by-ancestor? objects frame position)))
+                       (conj! frame))))
+            (recur (inc i) result)))
+        (persistent! result)))))
+
 (defn get-frames-by-position
   ([objects position] (get-frames-by-position objects position nil))
   ([objects position options]
-   (->> (get-frames objects options)
-        (filter #(and ^boolean (some? position)
-                      ^boolean (gsh/has-point? % position)
-                      ^boolean (not (clipped-by-ancestor? objects % position))))
-        (sort-z-index-objects objects))))
+   (let [index (when (nil? options)
+                 (get-frames-index objects))]
+     (->> (if (some? index)
+            (when (some? position)
+              (get-indexed-frames-by-position objects index position))
+            (->> (get-frames objects options)
+                 (filter #(and ^boolean (some? position)
+                               ^boolean (gsh/has-point? % position)
+                               ^boolean (not (clipped-by-ancestor? objects % position))))))
+          (sort-z-index-objects objects)))))
 
 (defn top-nested-frame
   "Search for the top nested frame for positioning shapes when moving or creating.
