@@ -7,7 +7,7 @@ use crate::shapes;
 use crate::shapes::Shape;
 use crate::uuid::Uuid;
 
-use crate::shapes::StructureEntry;
+use crate::shapes::{StructureEntry, StructureEntryType};
 use crate::skia;
 
 use std::cell::OnceCell;
@@ -394,6 +394,18 @@ impl ShapesPoolImpl {
             .keys()
             .map(|idx| self.shapes[*idx].id)
             .collect()
+    }
+
+    /// The parent a structure modifier puts `id` under right now, if one does.
+    /// A reparent preview moves a shape this way, leaving its `parent_id` as
+    /// it was.
+    pub fn structure_parent(&self, id: &Uuid) -> Option<Uuid> {
+        self.structure.iter().find_map(|(idx, entries)| {
+            entries
+                .iter()
+                .any(|entry| entry.entry_type == StructureEntryType::AddChild && entry.id == *id)
+                .then(|| self.shapes[*idx].id)
+        })
     }
 
     pub fn set_structure(&mut self, structure: HashMap<Uuid, Vec<StructureEntry>>) {

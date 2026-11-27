@@ -82,7 +82,7 @@ pub struct NodeRenderState {
     flattened: bool,
 }
 
-/// Which image filter a layer gets. Replay builds the Skia filter from the
+/// Which image filter a layer gets. Rendering builds the Skia filter from the
 /// shape as it is then, for the scale and render mode of the moment, so the
 /// display list itself holds none of those.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,7 +96,7 @@ pub enum LayerFilter {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DisplayListItem {
-    /// Starts a shape's items. Replay skips the next `len` items when the
+    /// Starts a shape's items. Rendering skips the next `len` items when the
     /// shape is hidden, filtered out, outside the tile or too small to see.
     /// A mask is only skipped when hidden or filtered out.
     Cull {
@@ -118,7 +118,7 @@ pub enum DisplayListItem {
         filter: LayerFilter,
     },
     Restore,
-    /// Replay skips it in fast mode and when no shadow is big enough to see.
+    /// Not drawn in fast mode or when no shadow is big enough to see.
     DropShadow {
         id: Uuid,
     },
@@ -444,6 +444,15 @@ fn dirty_with_ancestors(tree: ShapesPoolRef, changed: &HashSet<Uuid>) -> HashSet
     dirty
 }
 
+/// The first header in `list[from..end]`, with its range. The items before it
+/// belong to the enclosing container and are stepped over.
+fn next_header(list: &[DisplayListItem], from: usize, end: usize) -> Option<(Uuid, ItemRange)> {
+    (from..end).find_map(|i| match list[i] {
+        DisplayListItem::Cull { id, len, .. } => Some((id, i..i + 1 + len as usize)),
+        _ => None,
+    })
+}
+
 /// Finds, in an old display list, the ranges of the shapes listed directly
 /// inside one span: a container's children and mask, or the roots.
 ///
@@ -468,13 +477,9 @@ impl<'a> OldRanges<'a> {
         }
     }
 
-    /// The first header at or after `from`, with its range. Items between two
-    /// ranges belong to the container itself and are stepped over.
+    /// The first header at or after `from`, with its range.
     fn header_from(&self, from: usize) -> Option<(Uuid, ItemRange)> {
-        (from..self.span.end).find_map(|i| match self.old[i] {
-            DisplayListItem::Cull { id, len, .. } => Some((id, i..i + 1 + len as usize)),
-            _ => None,
-        })
+        next_header(self.old, from, self.span.end)
     }
 
     /// The old range of `id`, if it was listed directly inside the span.
@@ -494,6 +499,198 @@ impl<'a> OldRanges<'a> {
             self.index = Some(index);
         }
         self.index.as_ref()?.get(&id).cloned()
+    }
+}
+
+/// The range of `id` among the shapes listed directly inside `span`.
+fn child_range(list: &[DisplayListItem], span: ItemRange, id: Uuid) -> Option<ItemRange> {
+    let mut from = span.start;
+    while let Some((child, range)) = next_header(list, from, span.end) {
+        if child == id {
+            return Some(range);
+        }
+        from = range.end;
+    }
+    None
+}
+
+/// Where an interactive transform cuts the display list into three slices:
+/// the items before `range`, `range` itself, and the items after it. Only the
+/// middle one changes while the transform lasts.
+#[derive(Clone, Debug, PartialEq)]
+struct SliceCut {
+    /// The items of the shape that holds everything being transformed.
+    range: ItemRange,
+    /// The headers of that shape's ancestors, outermost first. A slice that
+    /// starts inside them enters each one again: its state and its clip.
+    ancestors: Vec<usize>,
+}
+
+/// The parent of `id` as the display list has it, so a reparent preview
+/// counts. None for a root.
+fn listed_parent(tree: ShapesPoolRef, id: &Uuid) -> Option<Uuid> {
+    tree.structure_parent(id)
+        .or_else(|| tree.get_raw(id)?.parent_id)
+        .filter(|parent| !parent.is_nil())
+}
+
+/// The shapes from a root down to `id`, `id` included.
+fn path_from_root(tree: ShapesPoolRef, id: Uuid) -> Vec<Uuid> {
+    // Deeper than any real tree: only a cycle in the parents gets this far.
+    const MAX_DEPTH: usize = 1024;
+    let mut path = vec![id];
+    while let Some(parent) = listed_parent(tree, &path[path.len() - 1]) {
+        if path.len() == MAX_DEPTH {
+            break;
+        }
+        path.push(parent);
+    }
+    path.reverse();
+    path
+}
+
+/// Whether the items of `shape` itself draw what its descendants look like,
+/// so that a change under it changes them too: a layer, a bool's path, or,
+/// when `shadows` are drawn, a drop shadow cast by the children.
+fn paints_descendants(shape: &Shape, tree: ShapesPoolRef, shadows: bool) -> bool {
+    if shape.needs_layer() || shape.is_bool() {
+        return true;
+    }
+    // A filled frame that holds its children casts the shadow of its own
+    // geometry alone. Any other container casts the shadow of its children.
+    shadows
+        && matches!(shape.shape_type, Type::Frame(_) | Type::Group(_))
+        && shape.drop_shadows_visible().next().is_some()
+        && !shape.uses_direct_container_drop_shadow(tree)
+}
+
+/// Finds where to cut the list for a transform of `ids`. `shadows` tells
+/// whether the render draws drop shadows.
+///
+/// Everything that moves sits under the nearest common ancestor of `ids`. The
+/// cut goes around that shape, or around the outermost of its ancestors whose
+/// own items draw their descendants: a layer cannot be entered by a slice
+/// halfway, and a bool's path or a group's shadow would stay behind in the
+/// slice below.
+///
+/// None when the shapes share no ancestor but the page, or when the list does
+/// not hold them.
+fn slice_cut(
+    tree: ShapesPoolRef,
+    list: &[DisplayListItem],
+    ids: &[Uuid],
+    shadows: bool,
+) -> Option<SliceCut> {
+    let (first, rest) = ids.split_first()?;
+    let mut path = path_from_root(tree, *first);
+    for id in rest {
+        let other = path_from_root(tree, *id);
+        let common = path.iter().zip(&other).take_while(|(a, b)| a == b).count();
+        path.truncate(common);
+    }
+    let outermost = path.iter().position(|id| {
+        tree.get(id)
+            .is_some_and(|shape| paints_descendants(shape, tree, shadows))
+    });
+    if let Some(index) = outermost {
+        path.truncate(index + 1);
+    }
+
+    let (root, above_root) = path.split_last()?;
+    let mut span = 0..list.len();
+    let mut ancestors = Vec::with_capacity(above_root.len());
+    for id in above_root {
+        let range = child_range(list, span, *id)?;
+        ancestors.push(range.start);
+        span = range.start + 1..range.end;
+    }
+    let range = child_range(list, span, *root)?;
+    Some(SliceCut { range, ancestors })
+}
+
+/// Whether `items` come out differently drawn on their own than drawn over
+/// what lies below them: true when a layer that sits in no other layer blends
+/// with its backdrop. Such items cannot be kept as an image of their own.
+fn reads_backdrop(items: &[DisplayListItem]) -> bool {
+    // One entry for each open save: whether it is a layer.
+    let mut open: Vec<bool> = Vec::new();
+    for item in items {
+        match item {
+            DisplayListItem::SaveClip(_) => open.push(false),
+            DisplayListItem::SaveLayer { blend, .. } => {
+                if *blend != skia::BlendMode::SrcOver && !open.contains(&true) {
+                    return true;
+                }
+                open.push(true);
+            }
+            DisplayListItem::Restore => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The shapes in `items` that draw a background blur, with the mask flag of
+/// their header. A blur reads the pixels already drawn under it.
+fn background_blurs(items: &[DisplayListItem]) -> Vec<(Uuid, bool)> {
+    let mut header = None;
+    let mut blurs = Vec::new();
+    for item in items {
+        match *item {
+            DisplayListItem::Cull { id, mask, .. } => header = Some((id, mask)),
+            DisplayListItem::BackgroundBlur { id } => {
+                let mask = header
+                    .filter(|(listed, _)| *listed == id)
+                    .is_some_and(|h| h.1);
+                blurs.push((id, mask));
+            }
+            _ => {}
+        }
+    }
+    blurs
+}
+
+/// How many tiles' slices are kept beyond the tiles in view.
+const SLICED_TILES_SPARE: usize = 8;
+
+/// Pixels kept around a tile in each slice image.
+const SLICE_BORDER: i32 = 2;
+
+/// The slices of one tile that stay the same while a transform lasts, as
+/// images of the tile. `above` is None when nothing is drawn there.
+#[derive(Clone)]
+struct TileSlices {
+    below: skia::Image,
+    above: Option<skia::Image>,
+}
+
+/// The slices kept while an interactive transform lasts. They stand for one
+/// cut of one display list at one scale: a change in any of the three drops
+/// every image.
+#[derive(Default)]
+struct SliceCache {
+    /// The cut, the display list version and the scale the images are for.
+    key: Option<(SliceCut, u64, u32)>,
+    /// Whether that cut can be drawn in slices at all.
+    usable: bool,
+    /// The background blurs above the cut. A tile that shows one is drawn
+    /// in one piece: the blur reads what the middle slice draws.
+    above_blurs: Vec<(Uuid, bool)>,
+    /// Whether the middle slice draws a background blur. Its backdrop
+    /// reaches into the tile's margins, so the image below keeps them.
+    middle_blurs: bool,
+    tiles: HashMap<tiles::Tile, TileSlices>,
+}
+
+impl SliceCache {
+    fn clear(&mut self) {
+        self.key = None;
+        self.usable = false;
+        self.above_blurs.clear();
+        self.middle_blurs = false;
+        self.tiles.clear();
     }
 }
 
@@ -698,6 +895,12 @@ pub(crate) struct RenderState {
     /// Whether every change since the display list was built is in
     /// `displaylist_dirty`. When false, the next build lists everything.
     displaylist_valid: bool,
+    /// Goes up whenever a build changes the display list's items.
+    displaylist_version: u64,
+    /// The cut this render draws its tiles around, when it draws in slices.
+    slice_cut: Option<SliceCut>,
+    /// The slices kept while an interactive transform lasts.
+    slices: SliceCache,
     pub current_tile: Option<tiles::Tile>,
     pub render_area: Rect,
     // render_area expanded by surface margins — used for visibility checks so that
@@ -939,6 +1142,9 @@ impl RenderState {
             displaylist_roots: vec![],
             displaylist_dirty: HashSet::default(),
             displaylist_valid: false,
+            displaylist_version: 0,
+            slice_cut: None,
+            slices: SliceCache::default(),
             current_tile: None,
             render_area: Rect::new_empty(),
             render_area_with_margins: Rect::new_empty(),
@@ -1082,7 +1288,7 @@ impl RenderState {
         clip_bounds: Option<&ClipStack>,
         target_surface: SurfaceId,
     ) {
-        if self.options.is_fast_mode() {
+        if !self.draws_background_blur() {
             return;
         }
         if matches!(shape.shape_type, Type::SVGRaw(_)) {
@@ -1287,6 +1493,7 @@ impl RenderState {
         self.background_color = color;
         // Tiles bake the background in; old atlas pixels would show on pan/zoom.
         self.surfaces.atlas.clear();
+        self.slices.clear();
     }
 
     pub fn set_preview_mode(&mut self, enabled: bool) {
@@ -2860,13 +3067,12 @@ impl RenderState {
         let root_ids = Self::render_root_ids(base_object, tree)?;
         let paint_roots: Vec<Uuid> = root_ids.iter().rev().copied().collect();
         let focus_root_ids = Self::focus_roots(tree, &self.focus_mode, &paint_roots);
-        // The sync path still walks the tree and never replays the list.
-        if !sync_render {
-            // A render of a single shape is a one-off, maybe of another tree:
-            // its list is neither built from the kept one nor kept itself.
-            let keep = base_object.is_none();
-            self.update_displaylist(tree, &focus_root_ids, keep);
-        }
+        // Sync and async renders both render the list. A render of a single
+        // shape is a one-off, maybe of another tree: its list is neither built
+        // from the kept one nor kept itself.
+        let keep = base_object.is_none();
+        self.update_displaylist(tree, &focus_root_ids, keep);
+        self.update_slices(tree);
         self.cur_displaylistitem = self.displaylist.len();
 
         #[allow(unused)]
@@ -3208,6 +3414,12 @@ impl RenderState {
     #[inline]
     pub(crate) fn masked_group_layer_skips(&self) -> (bool, bool) {
         (self.should_skip_drop_shadows(), self.options.is_fast_mode())
+    }
+
+    /// Background blurs are left out in fast mode.
+    #[inline]
+    pub(crate) fn draws_background_blur(&self) -> bool {
+        !self.options.is_fast_mode()
     }
 
     /// Skip all drop/inner shadows in fast mode, or when even a large design-space
@@ -4190,7 +4402,7 @@ impl RenderState {
         Ok(true)
     }
 
-    /// Whether replay skips a shape's whole range on the current tile: the
+    /// Whether the current tile skips a shape's whole range: the
     /// viewer filter, then `shape_is_culled` against the tile. `group_reach`
     /// widens the tile by how far effects around the shape can sample.
     fn culls_shape(&self, tree: ShapesPoolRef, id: &Uuid, mask: bool) -> bool {
@@ -4241,7 +4453,7 @@ impl RenderState {
         cmd: DisplayListItem,
     ) {
         match cmd {
-            // The replay loop reads the header and skips the range itself.
+            // The tile loop reads the header and skips the range itself.
             DisplayListItem::Cull { .. } => {}
             DisplayListItem::Shape { id } => {
                 let Some(element) = tree.get(&id) else {
@@ -4829,7 +5041,7 @@ impl RenderState {
 
     /// Lists what each root's subtree paints, in paint order. The list reads
     /// only the tree: it holds no geometry, and nothing in it depends on the
-    /// scale or the render mode. Replay decides those.
+    /// scale or the render mode. Those are decided when it is rendered.
     ///
     /// `old` is the list of an earlier build and `changed` the shapes changed
     /// since. Those shapes and their ancestors are listed afresh. Every other
@@ -4879,6 +5091,9 @@ impl RenderState {
             Vec::new()
         };
         self.displaylist = Self::build_displaylist(tree, root_ids, &old, &self.displaylist_dirty);
+        if self.displaylist != old {
+            self.displaylist_version += 1;
+        }
         self.displaylist_roots.clear();
         self.displaylist_roots.extend_from_slice(root_ids);
         self.displaylist_dirty.clear();
@@ -4896,6 +5111,218 @@ impl RenderState {
     pub fn invalidate_displaylist(&mut self) {
         self.displaylist_valid = false;
         self.displaylist_dirty.clear();
+    }
+
+    /// Drops the slices kept for an interactive transform.
+    pub fn clear_slices(&mut self) {
+        self.slices.clear();
+        self.slice_cut = None;
+    }
+
+    /// Decides whether this render draws its tiles in slices, and drops the
+    /// kept slices when they no longer match.
+    ///
+    /// Only an interactive transform is sliced. Two things above the cut read
+    /// pixels from the slices under them: a layer that blends with its
+    /// backdrop, which stops slicing, and a background blur, which makes the
+    /// tiles it shows in draw in one piece. A drop shadow is drawn from its
+    /// own shape, and the cut keeps clear of those cast by children.
+    fn update_slices(&mut self, tree: ShapesPoolRef) {
+        self.slice_cut = None;
+        if !self.options.is_interactive_transform()
+            || !self.options.is_fast_mode()
+            || self.viewer_masked_pass()
+            || !self.displaylist_valid
+        {
+            return;
+        }
+        let shadows = !self.should_skip_drop_shadows();
+        let Some(cut) = slice_cut(tree, &self.displaylist, tree.modifier_ids(), shadows) else {
+            return;
+        };
+        let key = (cut, self.displaylist_version, self.get_scale().to_bits());
+        if self.slices.key.as_ref() != Some(&key) {
+            let (middle, above) = (
+                &self.displaylist[key.0.range.clone()],
+                &self.displaylist[key.0.range.end..],
+            );
+            self.slices.tiles.clear();
+            self.slices.usable = !reads_backdrop(above);
+            self.slices.above_blurs = background_blurs(above);
+            self.slices.middle_blurs = !background_blurs(middle).is_empty();
+            self.slices.key = Some(key);
+        }
+        if self.slices.usable {
+            self.slice_cut = self.slices.key.as_ref().map(|key| key.0.clone());
+        }
+    }
+
+    /// Renders `range` of the display list on Current for the current tile.
+    ///
+    /// `ancestors` are the headers of the containers that `range` starts
+    /// inside. Each is entered first, its state and its clip but not its own
+    /// painting, unless the tile culls it. Whatever is still open at the end
+    /// is closed. Returns whether anything was drawn.
+    fn render_slice(&mut self, tree: ShapesPoolRef, ancestors: &[usize], range: ItemRange) -> bool {
+        let saves = self.surfaces.canvas(SurfaceId::Current).save_count();
+        let stacks = (
+            self.group_reach.len(),
+            self.nested_fills.len(),
+            self.nested_blurs.len(),
+        );
+
+        let mut next = range.start;
+        for &header in ancestors {
+            let DisplayListItem::Cull { id, len, mask } = self.displaylist[header] else {
+                break;
+            };
+            if self.culls_shape(tree, &id, mask) {
+                // Nothing under it shows in this tile: go on after it.
+                next = next.max(header + 1 + len as usize);
+                break;
+            }
+            // Its own items end where its first child starts.
+            for index in header + 1..self.displaylist.len() {
+                match self.displaylist[index] {
+                    DisplayListItem::Cull { .. } => break,
+                    item @ (DisplayListItem::Open { .. } | DisplayListItem::SaveClip(_)) => {
+                        self.render_displaylistitem(tree, SurfaceId::Current, item);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut drew = false;
+        while next < range.end {
+            let item = self.displaylist[next];
+            next += 1;
+            match item {
+                DisplayListItem::Cull { id, len, mask } => {
+                    if self.culls_shape(tree, &id, mask) {
+                        next += len as usize;
+                    }
+                }
+                item => {
+                    drew |= !matches!(
+                        item,
+                        DisplayListItem::Open { .. }
+                            | DisplayListItem::Close
+                            | DisplayListItem::SaveClip(_)
+                            | DisplayListItem::Restore
+                    );
+                    self.render_displaylistitem(tree, SurfaceId::Current, item);
+                }
+            }
+        }
+
+        self.surfaces
+            .canvas(SurfaceId::Current)
+            .restore_to_count(saves);
+        self.group_reach.truncate(stacks.0);
+        self.nested_fills.truncate(stacks.1);
+        self.nested_blurs.truncate(stacks.2);
+        drew
+    }
+
+    /// Draws the current tile on Current from three slices of the display
+    /// list. The slices below and above the cut are drawn once and kept as
+    /// images. The middle one holds the shapes being transformed and is drawn
+    /// every time, straight over the image of what lies below.
+    fn render_tile_in_slices(&mut self, tree: ShapesPoolRef, tile: tiles::Tile, cut: &SliceCut) {
+        let end = self.displaylist.len();
+        if self.draws_background_blur()
+            && self
+                .slices
+                .above_blurs
+                .iter()
+                .any(|(id, mask)| !self.culls_shape(tree, id, *mask))
+        {
+            self.render_slice(tree, &[], 0..end);
+            return;
+        }
+        // The tile is copied to the screen with filtering, which reads a
+        // pixel past its edge: keep a border around it, or the edge row blends
+        // with whatever the margin holds.
+        let drawable = self
+            .surfaces
+            .tile_drawable_rect()
+            .with_outset((SLICE_BORDER, SLICE_BORDER));
+        let origin = (drawable.left as f32, drawable.top as f32);
+        // A background blur in the middle slice reads the margins too.
+        let below_rect = if self.slices.middle_blurs && self.draws_background_blur() {
+            self.surfaces.tile_surface_rect()
+        } else {
+            drawable
+        };
+        let below_origin = (below_rect.left as f32, below_rect.top as f32);
+
+        let above = match self.slices.tiles.get(&tile).cloned() {
+            Some(kept) => {
+                let mut replace = skia::Paint::default();
+                replace.set_blend_mode(skia::BlendMode::Src);
+                self.surfaces.canvas(SurfaceId::Current).draw_image(
+                    &kept.below,
+                    below_origin,
+                    Some(&replace),
+                );
+                kept.above
+            }
+            None => {
+                // Above goes first, on an empty surface, so that below can
+                // stay on Current for this frame once its image is taken.
+                self.surfaces
+                    .canvas(SurfaceId::Current)
+                    .clear(skia::Color::TRANSPARENT);
+                let drew_above = self.render_slice(tree, &cut.ancestors, cut.range.end..end);
+                let above = drew_above
+                    .then(|| self.surfaces.snapshot_rect(SurfaceId::Current, drawable))
+                    .flatten();
+                self.surfaces
+                    .canvas(SurfaceId::Current)
+                    .clear(self.background_color);
+                if drew_above && above.is_none() {
+                    // No image could be taken of it: draw the tile in one piece.
+                    self.render_slice(tree, &[], 0..end);
+                    return;
+                }
+                self.render_slice(tree, &[], 0..cut.range.start);
+                if let Some(below) = self.surfaces.snapshot_rect(SurfaceId::Current, below_rect) {
+                    self.keep_tile_slices(
+                        tile,
+                        TileSlices {
+                            below,
+                            above: above.clone(),
+                        },
+                    );
+                }
+                above
+            }
+        };
+
+        self.render_slice(tree, &cut.ancestors, cut.range.clone());
+        if let Some(above) = above {
+            self.surfaces
+                .canvas(SurfaceId::Current)
+                .draw_image(&above, origin, None);
+        }
+    }
+
+    /// Keeps a tile's slices, making room first. Each image is a texture the
+    /// size of a tile, so the cache holds little more than the tiles in view.
+    fn keep_tile_slices(&mut self, tile: tiles::Tile, slices: TileSlices) {
+        let in_view = self.pending_tiles.tile_rect;
+        let columns = (in_view.x2() - in_view.x1() + 1).max(0) as usize;
+        let rows = (in_view.y2() - in_view.y1() + 1).max(0) as usize;
+        if self.slices.tiles.len() >= columns * rows + SLICED_TILES_SPARE {
+            self.slices
+                .tiles
+                .retain(|tile, _| self.tile_viewbox.is_visible(tile));
+        }
+        if self.slices.tiles.len() >= columns * rows + SLICED_TILES_SPARE {
+            self.slices.tiles.clear();
+        }
+        self.slices.tiles.insert(tile, slices);
     }
 
     /// The focused shapes in paint order, as roots. A focused shape inside
@@ -4965,6 +5392,15 @@ impl RenderState {
                     let mut is_empty = true;
                     let mut early_return = false;
                     let mut iteration = 0;
+                    // An interactive transform draws a fresh tile in slices,
+                    // in one go: its visible tiles never yield.
+                    if self.cur_displaylistitem == 0 {
+                        if let Some(cut) = self.slice_cut.take() {
+                            self.render_tile_in_slices(tree, current_tile, &cut);
+                            self.slice_cut = Some(cut);
+                            self.cur_displaylistitem = self.displaylist.len();
+                        }
+                    }
                     while self.cur_displaylistitem < self.displaylist.len() {
                         let item = self.displaylist[self.cur_displaylistitem];
                         self.cur_displaylistitem += 1;
@@ -5066,6 +5502,7 @@ impl RenderState {
 
                 let viewer_masked_pass = self.viewer_masked_pass();
                 let current_scale = self.get_scale();
+                let draws_background_blur = self.draws_background_blur();
 
                 let Some(ids) = self.tiles.get_shapes_at(next_tile) else {
                     // If the tile is empty we do not need to render it.
@@ -5087,7 +5524,7 @@ impl RenderState {
                 // If so, we need ALL root shapes rendered (not just those
                 // assigned to this tile) because the blur snapshots Current
                 // which must contain the shapes behind it.
-                let bg_blur_reach = if self.options.is_fast_mode() {
+                let bg_blur_reach = if !draws_background_blur {
                     None
                 } else {
                     Self::background_blur_in_tile(
@@ -5125,7 +5562,7 @@ impl RenderState {
                     self.current_tile_had_shapes = true;
                 }
 
-                // Replay the render's paint list from the start for this tile.
+                // Render the display list from the start for this tile.
                 self.cur_displaylistitem = 0;
 
                 self.pending_nodes
@@ -5421,6 +5858,8 @@ impl RenderState {
         // here when no shapes changed, or the next render clears the canvas.
         if !ids.is_empty() {
             self.preserve_target_during_render = true;
+            // A changed shape may show in any kept slice.
+            self.slices.clear();
         }
 
         for shape_id in ids.iter() {
@@ -5616,6 +6055,7 @@ impl RenderState {
     pub fn prepare_context_loss_cleanup(&mut self) {
         // Drop cached GPU-backed snapshots before dropping the render state.
         self.backbuffer_crop_cache.clear();
+        self.clear_slices();
         self.surfaces.invalidate_tile_cache();
         // Mark context as abandoned so resource destructors avoid issuing
         // GL commands when the browser has already lost/restored the context.
@@ -5632,7 +6072,7 @@ mod tests {
     use super::DisplayListItem as Item;
     use super::*;
     use crate::shapes::{
-        Frame, Group, Rect as RectType, ShadowStyle, StructureEntry, StructureEntryType,
+        Bool, Frame, Group, Rect as RectType, ShadowStyle, StructureEntry, StructureEntryType,
     };
     use crate::state::ShapesPool;
 
@@ -6024,8 +6464,8 @@ mod tests {
         );
     }
 
-    /// Replay jumps `len` items from a header it culls. The jump must leave
-    /// the canvas and the nested stacks as it found them.
+    /// Rendering jumps `len` items from a header it culls. The jump must
+    /// leave the canvas and the nested stacks as it found them.
     #[test]
     fn every_header_range_closes_exactly_what_it_opens() {
         // board (clips, half opacity)
@@ -6131,8 +6571,8 @@ mod tests {
         );
     }
 
-    /// Replay reads the blur's radius, so neither a zoom nor a drag that
-    /// scales the frame's content needs the list built again.
+    /// The blur's radius is read at render time, so neither a zoom nor a drag
+    /// that scales the frame's content needs the list built again.
     #[test]
     fn a_frame_layer_blur_is_listed_by_its_frame() {
         let mut pool = ShapesPool::new();
@@ -6152,8 +6592,8 @@ mod tests {
         }));
     }
 
-    /// Whether a shadow is big enough to see depends on the zoom, so replay
-    /// decides. The list holds it at every zoom.
+    /// Whether a shadow is big enough to see depends on the zoom, so that is
+    /// decided at render time. The list holds it at every zoom.
     #[test]
     fn a_drop_shadow_is_listed_however_small() {
         let mut pool = ShapesPool::new();
@@ -6491,6 +6931,262 @@ mod tests {
         pool.clean_all();
 
         assert_eq!(rebuild(&pool, &roots, &preview, &parents), committed);
+    }
+
+    /// Where `id`'s items sit in `list`.
+    fn range_of(list: &[Item], id: Uuid) -> ItemRange {
+        let start = list
+            .iter()
+            .position(|item| matches!(item, Item::Cull { id: listed, .. } if *listed == id))
+            .expect("the shape is listed");
+        let Item::Cull { len, .. } = list[start] else {
+            unreachable!()
+        };
+        start..start + 1 + len as usize
+    }
+
+    #[test]
+    fn a_transform_is_cut_around_the_moved_shape() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        pool.get_mut(&board).expect("board").set_clip(true);
+        add_shape(&mut pool, Some(board), rect_type());
+        let moved = add_shape(&mut pool, Some(board), rect_type());
+        add_shape(&mut pool, Some(board), rect_type());
+        let list = build(&pool, &[board]);
+
+        let cut = slice_cut(&pool, &list, &[moved], false).expect("a cut");
+
+        assert_eq!(cut.range, range_of(&list, moved));
+        assert_eq!(cut.ancestors, vec![range_of(&list, board).start]);
+    }
+
+    /// A slice cannot start inside an open layer, so the cut goes around the
+    /// outermost ancestor that draws into one.
+    #[test]
+    fn a_cut_moves_out_to_the_outermost_layer() {
+        let mut pool = ShapesPool::new();
+        let root = add_shape(&mut pool, None, frame_type());
+        let outer = add_shape(&mut pool, Some(root), frame_type());
+        let inner = add_shape(&mut pool, Some(outer), frame_type());
+        let moved = add_shape(&mut pool, Some(inner), rect_type());
+        for id in [outer, inner] {
+            pool.get_mut(&id).expect("frame").set_opacity(0.5);
+        }
+        let list = build(&pool, &[root]);
+
+        let cut = slice_cut(&pool, &list, &[moved], false).expect("a cut");
+
+        assert_eq!(cut.range, range_of(&list, outer));
+        assert_eq!(cut.ancestors, vec![range_of(&list, root).start]);
+    }
+
+    /// A masked group draws into a layer, so moving its mask or its content
+    /// cuts around the whole group.
+    #[test]
+    fn a_cut_goes_around_a_masked_group() {
+        let mut pool = ShapesPool::new();
+        let masked = add_shape(&mut pool, None, masked_group_type());
+        let mask = add_shape(&mut pool, Some(masked), rect_type());
+        let content = add_shape(&mut pool, Some(masked), rect_type());
+        let list = build(&pool, &[masked]);
+
+        for moved in [mask, content] {
+            let cut = slice_cut(&pool, &list, &[moved], false).expect("a cut");
+            assert_eq!(cut.range, 0..list.len());
+            assert!(cut.ancestors.is_empty());
+        }
+    }
+
+    /// A bool is drawn from its children as one path: they have no items of
+    /// their own to cut around.
+    #[test]
+    fn a_cut_goes_around_a_bool() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let bool_shape = add_shape(&mut pool, Some(board), Type::Bool(Bool::default()));
+        let operand = add_shape(&mut pool, Some(bool_shape), rect_type());
+        let list = build(&pool, &[board]);
+
+        let cut = slice_cut(&pool, &list, &[operand], false).expect("a cut");
+
+        assert_eq!(cut.range, range_of(&list, bool_shape));
+    }
+
+    /// A group casts the shadow of its children, and that shadow is drawn
+    /// before them: cut inside the group, it would stay behind in the slice
+    /// below while a child moves.
+    #[test]
+    fn a_cut_goes_around_a_group_that_casts_its_childrens_shadow() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let group = add_shape(&mut pool, Some(board), Type::Group(Group::default()));
+        let moved = add_shape(&mut pool, Some(group), rect_type());
+        pool.get_mut(&group)
+            .expect("group")
+            .add_shadow(drop_shadow((4.0, 4.0)));
+        let list = build(&pool, &[board]);
+
+        let cut = slice_cut(&pool, &list, &[moved], true).expect("a cut");
+        assert_eq!(cut.range, range_of(&list, group));
+
+        // A render that draws no shadows can cut inside the group.
+        let cut = slice_cut(&pool, &list, &[moved], false).expect("a cut");
+        assert_eq!(cut.range, range_of(&list, moved));
+    }
+
+    /// A filled board that clips its children casts the shadow of its own
+    /// geometry, whatever its children do.
+    #[test]
+    fn a_cut_goes_inside_a_board_that_casts_its_own_shadow() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let moved = add_shape(&mut pool, Some(board), rect_type());
+        let fill = crate::shapes::Fill::Solid(crate::shapes::SolidColor(skia::Color::WHITE));
+        let shape = pool.get_mut(&board).expect("board");
+        shape.set_clip(true);
+        shape.add_fill(fill);
+        shape.add_shadow(drop_shadow((4.0, 4.0)));
+        let list = build(&pool, &[board]);
+
+        let cut = slice_cut(&pool, &list, &[moved], true).expect("a cut");
+        assert_eq!(cut.range, range_of(&list, moved));
+
+        // Once a child casts a shadow too, the board's shadow follows it.
+        pool.get_mut(&moved)
+            .expect("moved")
+            .add_shadow(drop_shadow((4.0, 4.0)));
+        let list = build(&pool, &[board]);
+
+        let cut = slice_cut(&pool, &list, &[moved], true).expect("a cut");
+        assert_eq!(cut.range, range_of(&list, board));
+    }
+
+    #[test]
+    fn several_moved_shapes_are_cut_around_their_common_ancestor() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let other = add_shape(&mut pool, None, frame_type());
+        let layout = add_shape(&mut pool, Some(board), frame_type());
+        let first = add_shape(&mut pool, Some(layout), rect_type());
+        let second = add_shape(&mut pool, Some(layout), rect_type());
+        let apart = add_shape(&mut pool, Some(other), rect_type());
+        let list = build(&pool, &[board, other]);
+
+        let cut = slice_cut(&pool, &list, &[first, second], false).expect("a cut");
+        assert_eq!(cut.range, range_of(&list, layout));
+
+        // A shape and its own container: the container holds both.
+        let cut = slice_cut(&pool, &list, &[first, layout], false).expect("a cut");
+        assert_eq!(cut.range, range_of(&list, layout));
+
+        // Nothing but the page holds these two.
+        assert_eq!(slice_cut(&pool, &list, &[first, apart], false), None);
+        assert_eq!(slice_cut(&pool, &list, &[], false), None);
+    }
+
+    /// During a reparent preview the list holds the shape under its new
+    /// parent, while its `parent_id` still names the old one.
+    #[test]
+    fn a_reparent_preview_is_cut_under_the_new_parent() {
+        let mut pool = ShapesPool::new();
+        let from = add_shape(&mut pool, None, frame_type());
+        let to = add_shape(&mut pool, None, frame_type());
+        let moved = add_shape(&mut pool, Some(from), rect_type());
+        let roots = [from, to];
+        let entry = |entry_type, parent| StructureEntry::new(entry_type, 0, parent, moved, 0.0);
+        pool.set_structure(HashMap::from([
+            (from, vec![entry(StructureEntryType::RemoveChild, from)]),
+            (to, vec![entry(StructureEntryType::AddChild, to)]),
+        ]));
+        let list = build(&pool, &roots);
+
+        let cut = slice_cut(&pool, &list, &[moved], false).expect("a cut");
+
+        assert_eq!(cut.range, range_of(&list, moved));
+        assert_eq!(cut.ancestors, vec![range_of(&list, to).start]);
+    }
+
+    /// A background blur reads what is drawn under it. Above the cut it reads
+    /// the moving shapes; below it, or on a moving shape, it does not.
+    #[test]
+    fn background_blurs_are_found_on_either_side_of_a_cut() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let under = add_shape(&mut pool, Some(board), rect_type());
+        let moved = add_shape(&mut pool, Some(board), rect_type());
+        let over = add_shape(&mut pool, Some(board), rect_type());
+        let blur = Some(crate::shapes::Blur::new(
+            crate::shapes::BlurType::BackgroundBlur,
+            false,
+            10.0,
+        ));
+        for id in [under, over] {
+            pool.get_mut(&id).expect("shape").set_background_blur(blur);
+        }
+        let list = build(&pool, &[board]);
+        let cut = slice_cut(&pool, &list, &[moved], false).expect("a cut");
+
+        assert_eq!(
+            background_blurs(&list[cut.range.end..]),
+            vec![(over, false)]
+        );
+        assert!(background_blurs(&list[cut.range.clone()]).is_empty());
+        assert_eq!(
+            background_blurs(&list[..cut.range.start]),
+            vec![(under, false)]
+        );
+
+        pool.get_mut(&moved)
+            .expect("moved")
+            .set_background_blur(blur);
+        let list = build(&pool, &[board]);
+        let cut = slice_cut(&pool, &list, &[moved], false).expect("a cut");
+
+        assert_eq!(
+            background_blurs(&list[cut.range.clone()]),
+            vec![(moved, false)]
+        );
+    }
+
+    /// The slice above the cut is kept as an image and laid over the rest. A
+    /// layer that blends with its backdrop would have blended with nothing.
+    #[test]
+    fn only_a_blending_layer_outside_other_layers_reads_the_backdrop() {
+        let layer = |blend| Item::SaveLayer {
+            alpha: 1.0,
+            blend,
+            filter: LayerFilter::None,
+        };
+        let id = Uuid::new_v4();
+        let shape = Item::Shape { id };
+        let normal = layer(skia::BlendMode::SrcOver);
+        let multiply = layer(skia::BlendMode::Multiply);
+
+        assert!(!reads_backdrop(&[shape, normal, shape, Item::Restore]));
+        assert!(reads_backdrop(&[shape, multiply, shape, Item::Restore]));
+        // Inside another layer it blends with that layer alone.
+        assert!(!reads_backdrop(&[
+            normal,
+            multiply,
+            shape,
+            Item::Restore,
+            Item::Restore
+        ]));
+        // A clip is not a layer.
+        assert!(reads_backdrop(&[
+            Item::SaveClip(id),
+            multiply,
+            Item::Restore,
+            Item::Restore
+        ]));
+        // Restores for clips opened before the slice change nothing.
+        assert!(reads_backdrop(&[
+            Item::Restore,
+            Item::Restore,
+            multiply,
+            Item::Restore
+        ]));
     }
 
     #[test]

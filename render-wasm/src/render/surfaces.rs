@@ -719,6 +719,22 @@ impl Surfaces {
         self.margins
     }
 
+    /// The part of a tile surface such as Current that holds the tile itself,
+    /// without the margins around it.
+    /// The whole tile surface, margins included.
+    pub fn tile_surface_rect(&self) -> IRect {
+        IRect::from_wh(self.current.width(), self.current.height())
+    }
+
+    pub fn tile_drawable_rect(&self) -> IRect {
+        IRect::from_xywh(
+            self.margins.width,
+            self.margins.height,
+            self.current.width() - TILE_SIZE_MULTIPLIER * self.margins.width,
+            self.current.height() - TILE_SIZE_MULTIPLIER * self.margins.height,
+        )
+    }
+
     pub fn resize(&mut self, new_width: i32, new_height: i32) -> Result<()> {
         let gpu_state = get_gpu_state();
 
