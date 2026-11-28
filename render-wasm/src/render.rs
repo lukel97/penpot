@@ -610,9 +610,10 @@ fn slice_cut(
 }
 
 /// The items in `list` that read the pixels drawn under them, each with the
-/// shape whose items hold it: every background blur, and every layer that
-/// blends with its backdrop while no other layer is open. Such items come out
-/// differently when what lies under them changes.
+/// shape whose items hold it: every background blur and every layer that
+/// blends with its backdrop, while no other layer is open. Such items come
+/// out differently when what lies under them changes. Inside a layer they
+/// read that layer alone, which holds only what its shape draws.
 fn backdrop_readers(list: &[DisplayListItem]) -> Vec<(usize, Uuid)> {
     let mut readers = Vec::new();
     // The headers whose ranges are open, with where each one ends.
@@ -625,7 +626,11 @@ fn backdrop_readers(list: &[DisplayListItem]) -> Vec<(usize, Uuid)> {
         }
         match *item {
             DisplayListItem::Cull { id, len, .. } => headers.push((id, index + 1 + len as usize)),
-            DisplayListItem::BackgroundBlur { id } => readers.push((index, id)),
+            DisplayListItem::BackgroundBlur { id } => {
+                if !open.contains(&true) {
+                    readers.push((index, id));
+                }
+            }
             DisplayListItem::SaveClip(_) => open.push(false),
             DisplayListItem::SaveLayer { blend, .. } => {
                 if blend != skia::BlendMode::SrcOver && !open.contains(&true) {
@@ -775,6 +780,104 @@ fn slice_root(
     Some((*root, child_range(list, span, *root)?))
 }
 
+/// The area whose pixels the backdrop reader `item` of `owner` reads, in
+/// document units: what `owner` draws over and, for a background blur, as
+/// far past it as the blur reaches at `scale`, capped by the tile `margin` in
+/// device pixels as tiles draw it.
+fn reader_area(
+    tree: ShapesPoolRef,
+    item: &DisplayListItem,
+    owner: &Shape,
+    scale: f32,
+    margin: f32,
+) -> Rect {
+    let reach = match item {
+        DisplayListItem::BackgroundBlur { .. } => {
+            owner.visible_background_blur().map_or(0.0, |blur| {
+                let sigma = RenderState::background_blur_sigma(blur, scale, Some(margin));
+                (3.0 * sigma + 1.0).min(margin) / scale
+            })
+        }
+        _ => 0.0,
+    };
+    owner.extrect(tree, scale).with_outset((reach, reach))
+}
+
+/// Whether `board` hides what lies under it across `area`, in document
+/// units: a board that clips its children and has an opaque fill there, away
+/// from its rounded corners and the device pixel its edge shares with what
+/// lies under it. What reads the backdrop inside it over `area` reads only
+/// what the board and its children draw.
+fn hides_backdrop(board: &Shape, area: Rect, scale: f32) -> bool {
+    if !matches!(board.shape_type, Type::Frame(_))
+        || !board.clip()
+        || !board.transform.is_identity()
+    {
+        return false;
+    }
+    // An image may have transparent pixels of its own.
+    let opaque = board.fills.iter().any(|fill| {
+        matches!(
+            fill,
+            Fill::Solid(_) | Fill::LinearGradient(_) | Fill::RadialGradient(_)
+        ) && fill.is_opaque()
+    });
+    if !opaque {
+        return false;
+    }
+    let radius = board.shape_type.corners().map_or(0.0, |corners| {
+        corners
+            .iter()
+            .fold(0.0f32, |radius, corner| radius.max(corner.x).max(corner.y))
+    });
+    let inset = radius + 1.0 / scale;
+    let inner = board.selrect().with_inset((inset, inset));
+    inner.left <= area.left
+        && inner.top <= area.top
+        && area.right <= inner.right
+        && area.bottom <= inner.bottom
+}
+
+/// Whether what the backdrop reader at `index` of `owner` reads lies in a
+/// board inside `span` that hides what lies under it (see `hides_backdrop`),
+/// with no live slice cut out of the span between that board's start and the
+/// reader. Then the reader reads only what is drawn in its own moving slice,
+/// and moves with it.
+fn reads_inside_moving_board(
+    tree: ShapesPoolRef,
+    list: &[DisplayListItem],
+    span: &MovedSpan,
+    (index, owner): (usize, Uuid),
+    scale: f32,
+    margin: f32,
+) -> bool {
+    let Some(shape) = tree.get(&owner) else {
+        return false;
+    };
+    let area = reader_area(tree, &list[index], shape, scale, margin);
+    for header in ancestors_at(list, index).into_iter().rev() {
+        if header < span.range.start
+            || span
+                .live
+                .iter()
+                .any(|live| live.start < index && live.end > header)
+        {
+            break;
+        }
+        let DisplayListItem::Cull { id, .. } = list[header] else {
+            continue;
+        };
+        if id != owner
+            && tree
+                .get(&id)
+                .is_some_and(|board| hides_backdrop(board, area, scale))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The translation of a modifier that only moves, in document units.
 fn translation_of(modifier: &Matrix) -> Option<(f32, f32)> {
     math::is_move_only_matrix(modifier).then(|| (modifier.translate_x(), modifier.translate_y()))
@@ -797,13 +900,18 @@ struct MovedSpan {
 /// piece when its modifier only moves it and nothing inside moves another
 /// way. Once anything moves, what comes after it in paint order and reads the
 /// pixels under it is drawn live: inside a moving slice, in a live slice cut
-/// out of it, which moves with it; outside, in a live slice of its own. The
-/// rest is static. Runs that paint nothing get no slice.
+/// out of it, which moves with it; outside, in a live slice of its own. A
+/// reader inside a moving board that hides what lies under it reads only what
+/// moves with it, and stays in the moving slice. The rest is static. Runs
+/// that paint nothing get no slice. `scale` and the tile `margin`, in device
+/// pixels, tell how far a background blur reads.
 fn partition_slices(
     tree: ShapesPoolRef,
     list: &[DisplayListItem],
     moved: &[Uuid],
     shadows: bool,
+    scale: f32,
+    margin: f32,
 ) -> Option<Vec<Slice>> {
     let mut spans: Vec<MovedSpan> = Vec::new();
     if moved.len() > MAX_MOVED_SLICES {
@@ -859,6 +967,20 @@ fn partition_slices(
         if index < first_moved {
             continue;
         }
+        let span = merged.iter().position(|span| span.range.contains(&index));
+        if span.is_some_and(|span| {
+            merged[span].rigid
+                && reads_inside_moving_board(
+                    tree,
+                    list,
+                    &merged[span],
+                    (index, owner),
+                    scale,
+                    margin,
+                )
+        }) {
+            continue;
+        }
         // A reader whose owner the tree cannot place goes live with the
         // innermost shape listed around it.
         let range = match slice_root(tree, list, owner, shadows) {
@@ -871,7 +993,7 @@ fn partition_slices(
                 None => continue,
             },
         };
-        match merged.iter_mut().find(|span| span.range.contains(&index)) {
+        match span.map(|span| &mut merged[span]) {
             // Moved with the span, but drawn live over what lies under it.
             Some(span) if range.start > span.range.start && range.end <= span.range.end => {
                 span.live.push(range)
@@ -5013,8 +5135,16 @@ impl RenderState {
                 self.slices.images.clear();
                 self.slices.moving.clear();
             }
-            let slices =
-                partition_slices(tree, &self.displaylist, moved, shadows).unwrap_or_default();
+            let margin = self.surfaces.margins().width as f32;
+            let slices = partition_slices(
+                tree,
+                &self.displaylist,
+                moved,
+                shadows,
+                self.get_scale(),
+                margin,
+            )
+            .unwrap_or_default();
             self.slices.keys = slices
                 .iter()
                 .map(|slice| slice_key(tree, &self.displaylist, slice, scale_bits))
@@ -7312,7 +7442,7 @@ mod tests {
     }
 
     /// A background blur reads what lies under it, and so does a layer that
-    /// blends with its backdrop, unless another layer holds it.
+    /// blends with its backdrop, unless another layer holds them.
     #[test]
     fn backdrop_readers_are_blurs_and_blending_layers_outside_other_layers() {
         let layer = |blend| Item::SaveLayer {
@@ -7320,7 +7450,7 @@ mod tests {
             blend,
             filter: LayerFilter::None,
         };
-        let [a, b, c, d] = [(); 4].map(|_| Uuid::new_v4());
+        let [a, b, c, d, e] = [(); 5].map(|_| Uuid::new_v4());
         let normal = layer(skia::BlendMode::SrcOver);
         let multiply = layer(skia::BlendMode::Multiply);
         let header = |id, len| Item::Cull {
@@ -7349,6 +7479,12 @@ mod tests {
             multiply,
             Item::Restore,
             Item::Restore,
+            // Inside a layer a blur reads that layer alone.
+            header(e, 4),
+            normal,
+            Item::BackgroundBlur { id: e },
+            Item::Shape { id: e },
+            Item::Restore,
         ];
 
         assert_eq!(backdrop_readers(&list), vec![(1, a), (11, c), (15, d)]);
@@ -7372,7 +7508,7 @@ mod tests {
     }
 
     fn slices_of(pool: &ShapesPool, list: &[Item]) -> Vec<Slice> {
-        partition_slices(pool, list, pool.modifier_ids(), false).expect("slices")
+        partition_slices(pool, list, pool.modifier_ids(), false, 1.0, 256.0).expect("slices")
     }
 
     #[test]
@@ -7608,6 +7744,114 @@ mod tests {
 
         assert!(kinds.contains(&(first.start..last.end, SliceKind::Live)));
         assert_eq!(kinds[0], (0..first.start, SliceKind::Static));
+    }
+
+    /// A dragged board at (0, 0)-(400, 400) that clips its children, filled
+    /// with `fill`, holding a shape at `child` with a background blur that
+    /// reads 20 units past it. Returns the slices, the board, and the board's
+    /// and the blurred shape's ranges.
+    fn dragged_board_with_a_blur(
+        fill: skia::Color,
+        child: (f32, f32, f32, f32),
+    ) -> (Vec<Slice>, Uuid, ItemRange, ItemRange) {
+        let mut pool = ShapesPool::new();
+        let before = add_shape(&mut pool, None, rect_type());
+        let board = add_shape(&mut pool, None, frame_type());
+        let shape = pool.get_mut(&board).expect("board");
+        shape.set_selrect(0.0, 0.0, 400.0, 400.0);
+        shape.set_clip(true);
+        shape.add_fill(Fill::Solid(SolidColor(fill)));
+        add_shape(&mut pool, Some(board), rect_type());
+        let blurred = add_shape(&mut pool, Some(board), rect_type());
+        let shape = pool.get_mut(&blurred).expect("blurred");
+        shape.set_selrect(child.0, child.1, child.2, child.3);
+        shape.set_background_blur(background_blur());
+        add_shape(&mut pool, Some(board), rect_type());
+        translate(&mut pool, &[board], (25.0, 10.0));
+        let list = build(&pool, &[before, board]);
+        let slices = slices_of(&pool, &list);
+        (
+            slices,
+            board,
+            range_of(&list, board),
+            range_of(&list, blurred),
+        )
+    }
+
+    /// A blur inside a dragged board that hides what lies under it reads
+    /// only what moves with it: the board moves in one piece.
+    #[test]
+    fn a_blur_inside_an_opaque_dragged_board_moves_with_it() {
+        let (slices, board, range, _) =
+            dragged_board_with_a_blur(skia::Color::WHITE, (150.0, 150.0, 250.0, 250.0));
+
+        let kinds: Vec<_> = slices
+            .into_iter()
+            .map(|slice| (slice.range, slice.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (0..range.start, SliceKind::Static),
+                (
+                    range,
+                    SliceKind::Moving {
+                        root: board,
+                        fixed: 0
+                    }
+                ),
+            ]
+        );
+    }
+
+    /// Near the board's edge the blur reads what lies outside it, and through
+    /// a fill that lets the backdrop show it reads what lies under it: either
+    /// way it reads what stays put, so it is drawn live.
+    #[test]
+    fn a_blur_reading_past_a_dragged_board_is_drawn_live() {
+        let near_the_edge =
+            dragged_board_with_a_blur(skia::Color::WHITE, (5.0, 150.0, 105.0, 250.0));
+        let see_through = dragged_board_with_a_blur(
+            skia::Color::from_argb(128, 255, 255, 255),
+            (150.0, 150.0, 250.0, 250.0),
+        );
+
+        for (slices, _, _, blurred) in [near_the_edge, see_through] {
+            assert!(slices
+                .iter()
+                .any(|slice| slice.kind == SliceKind::Live && slice.range == blurred));
+        }
+    }
+
+    /// A blur inside a layer reads only that layer, which moves with it.
+    #[test]
+    fn a_blur_inside_a_dragged_translucent_group_moves_with_it() {
+        let mut pool = ShapesPool::new();
+        let group = add_shape(&mut pool, None, group_type());
+        pool.get_mut(&group).expect("group").set_opacity(0.5);
+        add_shape(&mut pool, Some(group), rect_type());
+        let blurred = add_shape(&mut pool, Some(group), rect_type());
+        pool.get_mut(&blurred)
+            .expect("blurred")
+            .set_background_blur(background_blur());
+        translate(&mut pool, &[group], (0.0, 40.0));
+        let list = build(&pool, &[group]);
+
+        let kinds: Vec<_> = slices_of(&pool, &list)
+            .into_iter()
+            .map(|slice| (slice.range, slice.kind))
+            .collect();
+
+        assert_eq!(
+            kinds,
+            vec![(
+                range_of(&list, group),
+                SliceKind::Moving {
+                    root: group,
+                    fixed: 0
+                }
+            )]
+        );
     }
 
     #[test]
