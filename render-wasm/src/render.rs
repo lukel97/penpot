@@ -710,9 +710,15 @@ enum SliceKind {
     /// Nothing in it changes: drawn once on each tile and kept as an image.
     Static,
     /// Drawn from the list on every frame, as the shapes stand now: what
-    /// moves other than as one piece, and what reads the pixels drawn under
-    /// it once something under it moves.
+    /// moves other than as one piece, and what reads the pixels under it
+    /// inside a moving slice, cut out of it.
     Live,
+    /// Stays put, but reads the pixels under it, which something under it
+    /// moves. A tile where nothing it reads changes draws it from images:
+    /// one of it alone, and one of the tile drawn without what changes, from
+    /// which the areas its readers draw over are copied (see
+    /// `still_readings`). Other tiles draw it live.
+    Reading,
     /// Moved as one piece by `root`'s translation: drawn once on each tile of
     /// its own space, kept as images, and laid down at the current
     /// translation. Its first `fixed` ancestors stay where they are, so their
@@ -780,27 +786,20 @@ fn slice_root(
     Some((*root, child_range(list, span, *root)?))
 }
 
-/// The area whose pixels the backdrop reader `item` of `owner` reads, in
-/// document units: what `owner` draws over and, for a background blur, as
-/// far past it as the blur reaches at `scale`, capped by the tile `margin` in
-/// device pixels as tiles draw it.
-fn reader_area(
-    tree: ShapesPoolRef,
-    item: &DisplayListItem,
-    owner: &Shape,
-    scale: f32,
-    margin: f32,
-) -> Rect {
-    let reach = match item {
-        DisplayListItem::BackgroundBlur { .. } => {
-            owner.visible_background_blur().map_or(0.0, |blur| {
-                let sigma = RenderState::background_blur_sigma(blur, scale, Some(margin));
-                (3.0 * sigma + 1.0).min(margin) / scale
-            })
-        }
-        _ => 0.0,
+/// How far past what `owner` draws over its backdrop reader `item` reads,
+/// in document units: for a background blur, as far as the blur reaches at
+/// `scale`, capped by the tile `margin` in device pixels as tiles draw it;
+/// otherwise the device pixel its edge shares.
+fn reader_reach(item: &DisplayListItem, owner: &Shape, scale: f32, margin: f32) -> f32 {
+    let blur = match item {
+        DisplayListItem::BackgroundBlur { .. } => owner.visible_background_blur(),
+        _ => None,
     };
-    owner.extrect(tree, scale).with_outset((reach, reach))
+    let device = blur.map_or(1.0, |blur| {
+        let sigma = RenderState::background_blur_sigma(blur, scale, Some(margin));
+        (3.0 * sigma + 1.0).min(margin)
+    });
+    device / scale
 }
 
 /// Whether `board` hides what lies under it across `area`, in document
@@ -854,7 +853,8 @@ fn reads_inside_moving_board(
     let Some(shape) = tree.get(&owner) else {
         return false;
     };
-    let area = reader_area(tree, &list[index], shape, scale, margin);
+    let reach = reader_reach(&list[index], shape, scale, margin);
+    let area = shape.extrect(tree, scale).with_outset((reach, reach));
     for header in ancestors_at(list, index).into_iter().rev() {
         if header < span.range.start
             || span
@@ -900,7 +900,7 @@ struct MovedSpan {
 /// piece when its modifier only moves it and nothing inside moves another
 /// way. Once anything moves, what comes after it in paint order and reads the
 /// pixels under it is drawn live: inside a moving slice, in a live slice cut
-/// out of it, which moves with it; outside, in a live slice of its own. A
+/// out of it, which moves with it; outside, in a reading slice of its own. A
 /// reader inside a moving board that hides what lies under it reads only what
 /// moves with it, and stays in the moving slice. The rest is static. Runs
 /// that paint nothing get no slice. `scale` and the tile `margin`, in device
@@ -1004,6 +1004,12 @@ fn partition_slices(
         }
     }
     let moved_ranges: Vec<ItemRange> = merged.iter().map(|span| span.range.clone()).collect();
+    // A run of readers that holds a moved shape draws it too.
+    let holds_moved = |range: &ItemRange| {
+        moved_ranges
+            .iter()
+            .any(|moved| range.start <= moved.start && moved.end <= range.end)
+    };
     let live = join_nearest(outermost(live), MAX_LIVE_RUNS, &moved_ranges);
     for span in merged.iter_mut() {
         span.live = join_nearest(
@@ -1065,7 +1071,8 @@ fn partition_slices(
     for (range, run) in outer {
         push(cursor..range.start, SliceKind::Static);
         match run {
-            Run::Live => push(range.clone(), SliceKind::Live),
+            Run::Live if holds_moved(&range) => push(range.clone(), SliceKind::Live),
+            Run::Live => push(range.clone(), SliceKind::Reading),
             Run::Moved(span) if !span.rigid => push(range.clone(), SliceKind::Live),
             Run::Moved(span) => {
                 let moving = SliceKind::Moving {
@@ -1186,7 +1193,7 @@ fn slice_key(tree: ShapesPoolRef, list: &[DisplayListItem], slice: &Slice, scale
         _ => None,
     };
     match slice.kind {
-        SliceKind::Static | SliceKind::Live => {
+        SliceKind::Static | SliceKind::Live | SliceKind::Reading => {
             0u8.hash(&mut state);
             for &header in &slice.ancestors {
                 header_id(header).hash(&mut state);
@@ -1214,8 +1221,19 @@ fn slice_key(tree: ShapesPoolRef, list: &[DisplayListItem], slice: &Slice, scale
             }
         }
     }
-    for item in &list[slice.range.clone()] {
-        hash_item(item, &mut state);
+    // A header whose range runs past the slice's end draws the same in it,
+    // however far past: what changes in a container the slice starts, such
+    // as a moving shape or a drop preview, leaves its key alone.
+    for index in slice.range.clone() {
+        let item = match list[index] {
+            DisplayListItem::Cull { id, len, mask } => DisplayListItem::Cull {
+                id,
+                len: len.min((slice.range.end - index - 1) as u32),
+                mask,
+            },
+            item => item,
+        };
+        hash_item(&item, &mut state);
     }
     state.finish()
 }
@@ -1230,24 +1248,221 @@ struct KeptImage {
     outset: i32,
 }
 
+/// A backdrop reader in a reading slice, in document units.
+#[derive(Clone, Debug, PartialEq)]
+struct ReaderArea {
+    /// The shape whose items hold it, with the mask flag of its header.
+    id: Uuid,
+    mask: bool,
+    /// What it draws over.
+    paints: Rect,
+    /// How far past a pixel it draws it reads.
+    reach: f32,
+}
+
+/// Where a slice's pixels change while an interactive transform lasts, in
+/// document units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Changes {
+    /// Nowhere, unless it reads its backdrop: see `still_readings`.
+    Nowhere,
+    /// Within `extent` while `root`, which it moves with, stands at `at`.
+    WithRoot {
+        root: Uuid,
+        extent: Rect,
+        at: (f32, f32),
+    },
+    Anywhere,
+}
+
+/// The slices an interactive transform draws its tiles in, and what drawing
+/// them needs, each by the slice's place in `slices`.
+#[derive(Default)]
+struct Cut {
+    slices: Vec<Slice>,
+    /// What each slice draws: keys its images.
+    keys: Vec<u64>,
+    /// Where each slice's pixels change, as the slices were cut.
+    changes: Vec<Changes>,
+    /// The backdrop readers of each reading slice. None when one of them is
+    /// not in the tree: the slice is always drawn live.
+    readers: Vec<Option<Vec<ReaderArea>>>,
+    /// For each reading slice, what the tile drawn up to it without what
+    /// changes holds: keys its fixed images.
+    fixed_keys: Vec<u64>,
+}
+
+/// What drawing `slices` of `list` needs besides the slices themselves, at
+/// `scale` and with the tile `margin` in device pixels. See `Cut`.
+fn prepare_cut(
+    tree: ShapesPoolRef,
+    list: &[DisplayListItem],
+    slices: Vec<Slice>,
+    scale: f32,
+    margin: f32,
+) -> Cut {
+    let keys: Vec<u64> = slices
+        .iter()
+        .map(|slice| slice_key(tree, list, slice, scale.to_bits()))
+        .collect();
+
+    let roots: Vec<Uuid> = slices
+        .iter()
+        .filter_map(|slice| match slice.kind {
+            SliceKind::Moving { root, .. } => Some(root),
+            _ => None,
+        })
+        .collect();
+    let with_root = |root: Uuid| match (
+        tree.get(&root),
+        tree.get_modifier(&root).and_then(translation_of),
+    ) {
+        (Some(shape), Some(at)) => Changes::WithRoot {
+            root,
+            extent: shape.extrect(tree, scale),
+            at,
+        },
+        _ => Changes::Anywhere,
+    };
+    // A live slice cut out of a moving one moves with its root, inside it.
+    let changes = slices
+        .iter()
+        .map(|slice| match slice.kind {
+            SliceKind::Static | SliceKind::Reading => Changes::Nowhere,
+            SliceKind::Moving { root, .. } => with_root(root),
+            SliceKind::Live => slice
+                .ancestors
+                .iter()
+                .rev()
+                .find_map(|header| match list[*header] {
+                    DisplayListItem::Cull { id, .. } if roots.contains(&id) => Some(id),
+                    _ => None,
+                })
+                .map_or(Changes::Anywhere, with_root),
+        })
+        .collect();
+
+    let all_readers = backdrop_readers(list);
+    let readers = slices
+        .iter()
+        .map(|slice| {
+            if slice.kind != SliceKind::Reading {
+                return Some(Vec::new());
+            }
+            all_readers
+                .iter()
+                .filter(|(index, _)| slice.range.contains(index))
+                .map(|&(index, owner)| {
+                    let shape = tree.get(&owner)?;
+                    let mask = match ancestors_at(list, index).last().map(|header| list[*header]) {
+                        Some(DisplayListItem::Cull { id, mask, .. }) if id == owner => mask,
+                        _ => false,
+                    };
+                    Some(ReaderArea {
+                        id: owner,
+                        mask,
+                        paints: shape.extrect(tree, scale),
+                        reach: reader_reach(&list[index], shape, scale, margin),
+                    })
+                })
+                .collect()
+        })
+        .collect();
+
+    // What stays put up to each reading slice.
+    let mut state = DefaultHasher::new();
+    let fixed_keys = slices
+        .iter()
+        .zip(&keys)
+        .map(|(slice, key)| {
+            if matches!(slice.kind, SliceKind::Static | SliceKind::Reading) {
+                key.hash(&mut state);
+            }
+            if slice.kind == SliceKind::Reading {
+                state.finish()
+            } else {
+                0
+            }
+        })
+        .collect();
+
+    Cut {
+        slices,
+        keys,
+        changes,
+        readers,
+        fixed_keys,
+    }
+}
+
+/// Which of `slices` are reading slices a tile can draw from images: those
+/// whose readers that `show` on the tile read nothing over `area`, the tile in
+/// document units, that the slices under them change. `changes` says where
+/// each slice's pixels change now. A reading slice drawn live changes them
+/// where its readers draw.
+///
+/// The image of the tile drawn without what changes then holds, where those
+/// readers draw, the pixels a full render draws there.
+fn still_readings(
+    slices: &[Slice],
+    changes: &[Changes],
+    readers: &[Option<Vec<ReaderArea>>],
+    area: Rect,
+    shows: impl Fn(&ReaderArea) -> bool,
+) -> Vec<bool> {
+    let mut changed: Vec<Rect> = Vec::new();
+    let mut anywhere = false;
+    let mut still = vec![false; slices.len()];
+    for (index, slice) in slices.iter().enumerate() {
+        match changes[index] {
+            Changes::Nowhere => {}
+            Changes::WithRoot { extent, .. } => changed.push(extent),
+            Changes::Anywhere => anywhere = true,
+        }
+        if slice.kind != SliceKind::Reading {
+            continue;
+        }
+        let Some(readers) = &readers[index] else {
+            anywhere = true;
+            continue;
+        };
+        let showing: Vec<&ReaderArea> = readers.iter().filter(|reader| shows(reader)).collect();
+        let reads_a_change = |reader: &&ReaderArea| {
+            let mut drawn = reader.paints;
+            if !drawn.intersect(area) {
+                return false;
+            }
+            let read = drawn.with_outset((reader.reach, reader.reach));
+            anywhere || changed.iter().any(|extent| extent.intersects(read))
+        };
+        if showing.iter().any(reads_a_change) {
+            changed.extend(showing.iter().map(|reader| reader.paints));
+        } else {
+            still[index] = true;
+        }
+    }
+    still
+}
+
 /// How an interactive transform draws its tiles in slices, and the images it
 /// keeps while the transform lasts.
 #[derive(Default)]
 struct SliceCache {
-    /// What `slices` were cut for: the display list's version, the moved
-    /// shapes, the scale and whether drop shadows are drawn.
+    /// What `cut` was cut for: the display list's version, the moved shapes,
+    /// the scale and whether drop shadows are drawn.
     cut_for: Option<(u64, u64, u32, bool)>,
-    slices: Vec<Slice>,
-    /// What each slice draws, by its place in `slices`: keys its images.
-    keys: Vec<u64>,
-    /// The background blurs drawn live. Images under one that shows on a
-    /// tile keep the tile's margins, which the blur reads.
+    cut: Cut,
+    /// The background blurs that may be drawn live. Images under one that
+    /// shows on a tile keep the tile's margins, which the blur reads.
     live_blurs: Vec<(Uuid, bool)>,
-    /// Images of static slices, by slice key and screen tile.
+    /// Images of static and reading slices, by slice key and screen tile.
     images: HashMap<(u64, tiles::Tile), KeptImage>,
     /// Images of moving slices, by slice key and tile of their own space:
     /// the document as it stands with the slice's translation taken away.
     moving: HashMap<(u64, tiles::Tile), Option<skia::Image>>,
+    /// Images of the tile drawn up to a reading slice without what changes,
+    /// by the slice's fixed key and screen tile.
+    fixed: HashMap<(u64, tiles::Tile), KeptImage>,
 }
 
 impl SliceCache {
@@ -1260,6 +1475,7 @@ impl SliceCache {
         let size = |image: &skia::Image| image.width() as usize * image.height() as usize * 4;
         self.images
             .values()
+            .chain(self.fixed.values())
             .filter_map(|kept| kept.image.as_ref())
             .chain(self.moving.values().flatten())
             .map(size)
@@ -5134,30 +5350,21 @@ impl RenderState {
             {
                 self.slices.images.clear();
                 self.slices.moving.clear();
+                self.slices.fixed.clear();
             }
+            let scale = self.get_scale();
             let margin = self.surfaces.margins().width as f32;
-            let slices = partition_slices(
-                tree,
-                &self.displaylist,
-                moved,
-                shadows,
-                self.get_scale(),
-                margin,
-            )
-            .unwrap_or_default();
-            self.slices.keys = slices
-                .iter()
-                .map(|slice| slice_key(tree, &self.displaylist, slice, scale_bits))
-                .collect();
+            let slices = partition_slices(tree, &self.displaylist, moved, shadows, scale, margin)
+                .unwrap_or_default();
             self.slices.live_blurs = slices
                 .iter()
-                .filter(|slice| slice.kind == SliceKind::Live)
+                .filter(|slice| matches!(slice.kind, SliceKind::Live | SliceKind::Reading))
                 .flat_map(|slice| background_blurs(&self.displaylist[slice.range.clone()]))
                 .collect();
-            self.slices.slices = slices;
+            self.slices.cut = prepare_cut(tree, &self.displaylist, slices, scale, margin);
             self.slices.cut_for = Some(cut_for);
         }
-        self.sliced = !self.slices.slices.is_empty();
+        self.sliced = !self.slices.cut.slices.is_empty();
     }
 
     /// Renders `range` of the display list on Current. See `render_slice_from`.
@@ -5251,11 +5458,9 @@ impl RenderState {
     /// live ones from the list. The images the tile misses are taken first.
     /// When one cannot be taken, the tile is drawn in one piece.
     fn render_tile_in_slices(&mut self, tree: ShapesPoolRef, tile: tiles::Tile) {
-        let slices = std::mem::take(&mut self.slices.slices);
-        let keys = std::mem::take(&mut self.slices.keys);
-        let composed = self.compose_tile_slices(tree, tile, &slices, &keys);
-        self.slices.slices = slices;
-        self.slices.keys = keys;
+        let cut = std::mem::take(&mut self.slices.cut);
+        let composed = self.compose_tile_slices(tree, tile, &cut);
+        self.slices.cut = cut;
         if !composed {
             let end = self.displaylist.len();
             self.surfaces
@@ -5288,13 +5493,8 @@ impl RenderState {
         reach.ceil() as i32
     }
 
-    fn compose_tile_slices(
-        &mut self,
-        tree: ShapesPoolRef,
-        tile: tiles::Tile,
-        slices: &[Slice],
-        keys: &[u64],
-    ) -> bool {
+    fn compose_tile_slices(&mut self, tree: ShapesPoolRef, tile: tiles::Tile, cut: &Cut) -> bool {
+        let slices = &cut.slices;
         if slices.is_empty() {
             return false;
         }
@@ -5318,52 +5518,39 @@ impl RenderState {
                 _ => None,
             })
             .collect();
+        let scale = self.get_scale();
+        let area = self
+            .render_area
+            .with_outset((outset as f32 / scale, outset as f32 / scale));
+        let changes: Vec<Changes> = cut
+            .changes
+            .iter()
+            .map(|changes| self.changes_now(tree, *changes))
+            .collect();
+        let still = still_readings(slices, &changes, &cut.readers, area, |reader| {
+            !self.culls_shape(tree, &reader.id, reader.mask)
+        });
 
         // Take the images this tile misses, each on an empty Current.
-        for ((slice, &key), translation) in slices.iter().zip(keys).zip(&translations) {
+        for (index, (slice, translation)) in slices.iter().zip(&translations).enumerate() {
+            let key = cut.keys[index];
             match (slice.kind, translation) {
                 (SliceKind::Static, _) => {
-                    let kept = self
-                        .slices
-                        .images
-                        .get(&(key, tile))
-                        .is_some_and(|kept| kept.outset >= outset);
-                    if kept {
-                        continue;
+                    if !self.keep_slice_image(tree, slice, key, tile, rect, outset) {
+                        return false;
                     }
-                    // The first slice holds what lies under everything: the
-                    // background, which what reads its backdrop there reads.
-                    let first = slice.range.start == 0;
-                    let ground = if first {
-                        self.background_color
-                    } else {
-                        skia::Color::TRANSPARENT
-                    };
-                    self.surfaces.canvas(SurfaceId::Current).clear(ground);
-                    let painted = self.render_slice(tree, &slice.ancestors, slice.range.clone());
-                    let image = if painted {
-                        let Some(image) = self.surfaces.snapshot_rect(SurfaceId::Current, rect)
-                        else {
-                            return false;
-                        };
-                        Some(image)
-                    } else {
-                        None
-                    };
-                    self.slices.images.insert(
-                        (key, tile),
-                        KeptImage {
-                            image,
-                            origin: (rect.left, rect.top),
-                            outset,
-                        },
-                    );
+                }
+                (SliceKind::Reading, _) if still[index] => {
+                    if !self.keep_slice_image(tree, slice, key, tile, rect, outset)
+                        || !self.keep_fixed_image(tree, cut, index, tile, rect, outset)
+                    {
+                        return false;
+                    }
                 }
                 (SliceKind::Moving { root, fixed }, Some(translation)) => {
                     // What the slice draws lies in its root's bounds: tiles
                     // of its own space away from them hold nothing.
                     let reach = tree.get(&root).map(|shape| {
-                        let scale = self.get_scale();
                         shape
                             .extrect(tree, scale)
                             .with_offset((-translation.0, -translation.1))
@@ -5374,7 +5561,7 @@ impl RenderState {
                         if self.slices.moving.contains_key(&(key, own)) {
                             continue;
                         }
-                        let own_rect = tiles::get_tile_rect(own, self.get_scale());
+                        let own_rect = tiles::get_tile_rect(own, scale);
                         if reach.is_some_and(|reach| !reach.intersects(own_rect)) {
                             self.slices.moving.insert((key, own), None);
                             continue;
@@ -5401,27 +5588,19 @@ impl RenderState {
         self.surfaces
             .canvas(SurfaceId::Current)
             .clear(self.background_color);
-        for ((slice, &key), translation) in slices.iter().zip(keys).zip(&translations) {
+        for (index, (slice, translation)) in slices.iter().zip(&translations).enumerate() {
+            let key = cut.keys[index];
             let laid = match (slice.kind, translation) {
                 (SliceKind::Static, _) => match self.slices.images.get(&(key, tile)).cloned() {
                     Some(kept) => {
-                        if let Some(image) = kept.image {
-                            let origin = (kept.origin.0 as f32, kept.origin.1 as f32);
-                            // The first slice holds the background already.
-                            let mut paint = skia::Paint::default();
-                            if slice.range.start == 0 {
-                                paint.set_blend_mode(skia::BlendMode::Src);
-                            }
-                            self.surfaces.canvas(SurfaceId::Current).draw_image(
-                                &image,
-                                origin,
-                                Some(&paint),
-                            );
-                        }
+                        self.draw_kept(&kept, slice.range.start == 0);
                         true
                     }
                     None => false,
                 },
+                (SliceKind::Reading, _) if still[index] => {
+                    self.lay_down_reading(tree, cut, index, tile, rect)
+                }
                 (SliceKind::Moving { fixed, .. }, Some(translation)) => {
                     self.lay_down_moving(tree, slice, fixed, key, rect, *translation)
                 }
@@ -5430,6 +5609,209 @@ impl RenderState {
             if !laid {
                 self.render_slice(tree, &slice.ancestors, slice.range.clone());
             }
+        }
+        true
+    }
+
+    /// Where a slice's pixels change now: `changes` as the slices were cut,
+    /// moved with its root since, with a device pixel more for the rounding
+    /// of where moving slices are laid down.
+    fn changes_now(&self, tree: ShapesPoolRef, changes: Changes) -> Changes {
+        let Changes::WithRoot { root, extent, at } = changes else {
+            return changes;
+        };
+        let Some(now) = tree.get_modifier(&root).and_then(translation_of) else {
+            return Changes::Anywhere;
+        };
+        let pixel = 1.0 / self.get_scale();
+        Changes::WithRoot {
+            root,
+            extent: extent
+                .with_offset((now.0 - at.0, now.1 - at.1))
+                .with_outset((pixel, pixel)),
+            at: now,
+        }
+    }
+
+    /// Takes the image of `slice`, keyed `key`, on `tile` unless one is kept
+    /// that holds `outset` pixels past the tile: `rect` of Current, with the
+    /// slice drawn alone. False when the image cannot be taken.
+    fn keep_slice_image(
+        &mut self,
+        tree: ShapesPoolRef,
+        slice: &Slice,
+        key: u64,
+        tile: tiles::Tile,
+        rect: skia::IRect,
+        outset: i32,
+    ) -> bool {
+        let kept = self
+            .slices
+            .images
+            .get(&(key, tile))
+            .is_some_and(|kept| kept.outset >= outset);
+        if kept {
+            return true;
+        }
+        // The first slice holds what lies under everything: the background,
+        // which what reads its backdrop there reads.
+        let ground = if slice.range.start == 0 {
+            self.background_color
+        } else {
+            skia::Color::TRANSPARENT
+        };
+        self.surfaces.canvas(SurfaceId::Current).clear(ground);
+        let painted = self.render_slice(tree, &slice.ancestors, slice.range.clone());
+        let image = if painted {
+            let Some(image) = self.surfaces.snapshot_rect(SurfaceId::Current, rect) else {
+                return false;
+            };
+            Some(image)
+        } else {
+            None
+        };
+        self.slices.images.insert(
+            (key, tile),
+            KeptImage {
+                image,
+                origin: (rect.left, rect.top),
+                outset,
+            },
+        );
+        true
+    }
+
+    /// Draws a kept image on Current where it was taken. The image of the
+    /// `first` slice holds the background already, and replaces what is there.
+    fn draw_kept(&mut self, kept: &KeptImage, first: bool) {
+        let Some(image) = &kept.image else {
+            return;
+        };
+        let mut paint = skia::Paint::default();
+        if first {
+            paint.set_blend_mode(skia::BlendMode::Src);
+        }
+        let origin = (kept.origin.0 as f32, kept.origin.1 as f32);
+        self.surfaces
+            .canvas(SurfaceId::Current)
+            .draw_image(image, origin, Some(&paint));
+    }
+
+    /// Takes the fixed image of the reading slice at `index` of `cut` on
+    /// `tile`, unless one is kept that holds `outset` pixels past it: the tile
+    /// drawn up to that slice without the slices that change, static ones
+    /// from their images. False when it cannot be taken.
+    fn keep_fixed_image(
+        &mut self,
+        tree: ShapesPoolRef,
+        cut: &Cut,
+        index: usize,
+        tile: tiles::Tile,
+        rect: skia::IRect,
+        outset: i32,
+    ) -> bool {
+        let key = cut.fixed_keys[index];
+        let kept = self
+            .slices
+            .fixed
+            .get(&(key, tile))
+            .is_some_and(|kept| kept.outset >= outset);
+        if kept {
+            return true;
+        }
+        self.surfaces
+            .canvas(SurfaceId::Current)
+            .clear(self.background_color);
+        for (slice, below) in cut.slices[..=index].iter().zip(&cut.keys) {
+            match slice.kind {
+                SliceKind::Static => {
+                    let Some(kept) = self.slices.images.get(&(*below, tile)).cloned() else {
+                        return false;
+                    };
+                    self.draw_kept(&kept, slice.range.start == 0);
+                }
+                SliceKind::Reading => {
+                    self.render_slice(tree, &slice.ancestors, slice.range.clone());
+                }
+                SliceKind::Live | SliceKind::Moving { .. } => {}
+            }
+        }
+        let Some(image) = self.surfaces.snapshot_rect(SurfaceId::Current, rect) else {
+            return false;
+        };
+        self.slices.fixed.insert(
+            (key, tile),
+            KeptImage {
+                image: Some(image),
+                origin: (rect.left, rect.top),
+                outset,
+            },
+        );
+        true
+    }
+
+    /// Lays the reading slice at `index` of `cut` down on Current from its
+    /// image, then copies from its fixed image the areas its readers that
+    /// show draw over, within `rect`. There the fixed image holds what a full
+    /// render draws: nothing they read changes. False when an image is
+    /// missing.
+    fn lay_down_reading(
+        &mut self,
+        tree: ShapesPoolRef,
+        cut: &Cut,
+        index: usize,
+        tile: tiles::Tile,
+        rect: skia::IRect,
+    ) -> bool {
+        let own = self.slices.images.get(&(cut.keys[index], tile)).cloned();
+        let fixed = self
+            .slices
+            .fixed
+            .get(&(cut.fixed_keys[index], tile))
+            .cloned();
+        let (Some(own), Some(fixed), Some(Some(readers))) = (own, fixed, cut.readers.get(index))
+        else {
+            return false;
+        };
+        let Some(image) = fixed.image else {
+            return false;
+        };
+        self.draw_kept(&own, cut.slices[index].range.start == 0);
+
+        let scale = self.get_scale();
+        let margins = self.surfaces.margins();
+        let area = self.render_area;
+        let held = skia::IRect::from_xywh(
+            fixed.origin.0,
+            fixed.origin.1,
+            image.width(),
+            image.height(),
+        );
+        let mut replace = skia::Paint::default();
+        replace.set_blend_mode(skia::BlendMode::Src);
+        for reader in readers {
+            if self.culls_shape(tree, &reader.id, reader.mask) {
+                continue;
+            }
+            let paints = reader.paints;
+            let device: skia::IRect = skia::RoundOut::round_out(&Rect::from_ltrb(
+                (paints.left - area.left) * scale + margins.width as f32,
+                (paints.top - area.top) * scale + margins.height as f32,
+                (paints.right - area.left) * scale + margins.width as f32,
+                (paints.bottom - area.top) * scale + margins.height as f32,
+            ));
+            let Some(dst) = skia::IRect::intersect(&device, &rect)
+                .and_then(|dst| skia::IRect::intersect(&dst, &held))
+            else {
+                continue;
+            };
+            let src = Rect::from(dst.with_offset((-fixed.origin.0, -fixed.origin.1)));
+            self.surfaces.canvas(SurfaceId::Current).draw_image_rect(
+                &image,
+                Some((&src, skia::canvas::SrcRectConstraint::Strict)),
+                Rect::from(dst),
+                &replace,
+            );
         }
         true
     }
@@ -5569,23 +5951,35 @@ impl RenderState {
         true
     }
 
-    /// Keeps the slice images within budget, a tile's worth for each slice
-    /// on every tile in view and some spare, up to `MAX_SLICE_BYTES`. Drops
+    /// Keeps the slice images within budget, a tile's worth for each image a
+    /// slice keeps on a tile, on every tile in view and some spare, up to
+    /// `MAX_SLICE_BYTES`. Drops
     /// first the images of slices no longer cut, then those out of view. When
     /// the images in view alone go over, keeping them would only redraw them
     /// every frame: slicing stops until the slices are cut again.
     fn trim_slice_images(&mut self, tree: ShapesPoolRef) {
         let side = tiles::TILE_SIZE as usize + 2 * SLICE_BORDER as usize;
         let in_view = self.tile_viewbox.visible_rect.len().max(0) as usize;
-        let slices = self.slices.slices.len().max(1);
+        // A reading slice keeps two images on a tile.
+        let cut = &self.slices.cut;
+        let readings = cut
+            .slices
+            .iter()
+            .filter(|slice| slice.kind == SliceKind::Reading)
+            .count();
+        let images = (cut.slices.len() + readings).max(1);
         let budget =
-            ((in_view + SLICED_TILES_SPARE) * slices * side * side * 4).min(MAX_SLICE_BYTES);
+            ((in_view + SLICED_TILES_SPARE) * images * side * side * 4).min(MAX_SLICE_BYTES);
         if self.slices.bytes() <= budget {
             return;
         }
-        let keys: HashSet<u64> = self.slices.keys.iter().copied().collect();
+        let keys: HashSet<u64> = cut.keys.iter().copied().collect();
+        let fixed_keys: HashSet<u64> = cut.fixed_keys.iter().copied().collect();
         self.slices.images.retain(|(key, _), _| keys.contains(key));
         self.slices.moving.retain(|(key, _), _| keys.contains(key));
+        self.slices
+            .fixed
+            .retain(|(key, _), _| fixed_keys.contains(key));
         if self.slices.bytes() <= budget {
             return;
         }
@@ -5593,15 +5987,19 @@ impl RenderState {
         self.slices
             .images
             .retain(|(_, tile), _| viewbox.is_visible(tile));
+        self.slices
+            .fixed
+            .retain(|(_, tile), _| viewbox.is_visible(tile));
         // A tile of a moving slice's own space is in view when, laid down at
         // the slice's translation, it meets the view.
         let scale = self.get_scale();
         let view = self.viewbox.area;
         let translations: HashMap<u64, (f32, f32)> = self
             .slices
+            .cut
             .slices
             .iter()
-            .zip(&self.slices.keys)
+            .zip(&self.slices.cut.keys)
             .filter_map(|(slice, key)| match slice.kind {
                 SliceKind::Moving { root, .. } => tree
                     .get_modifier(&root)
@@ -5620,10 +6018,10 @@ impl RenderState {
         if self.slices.bytes() <= budget {
             return;
         }
-        self.slices.images.clear();
-        self.slices.moving.clear();
-        self.slices.slices.clear();
-        self.slices.keys.clear();
+        // Keep `cut_for`: the slices are not cut again until it changes.
+        let cut_for = self.slices.cut_for;
+        self.slices.clear();
+        self.slices.cut_for = cut_for;
         self.sliced = false;
     }
 
@@ -7624,9 +8022,9 @@ mod tests {
     }
 
     /// A blur under a dragged shape reads only what stays put, so it is kept.
-    /// One over it reads the moving shape, so it is drawn on every frame.
+    /// One over it reads the moving shape where the shape reaches it.
     #[test]
-    fn only_a_blur_over_a_dragged_shape_is_drawn_live() {
+    fn only_a_blur_over_a_dragged_shape_reads_it() {
         let mut pool = ShapesPool::new();
         let board = add_shape(&mut pool, None, frame_type());
         let under = add_shape(&mut pool, Some(board), rect_type());
@@ -7656,16 +8054,17 @@ mod tests {
                         fixed: 1
                     }
                 ),
-                (range_of(&list, over), SliceKind::Live),
+                (range_of(&list, over), SliceKind::Reading),
             ]
         );
         assert!(range_of(&list, under).end <= range_of(&list, moved).start);
     }
 
     /// Each slice costs an image on every tile, so many blurs over a dragged
-    /// shape share a few live slices, which also draw what lies between them.
+    /// shape share a few reading slices, which also draw what lies between
+    /// them.
     #[test]
-    fn many_blurs_over_a_dragged_shape_share_a_few_live_slices() {
+    fn many_blurs_over_a_dragged_shape_share_a_few_reading_slices() {
         let mut pool = ShapesPool::new();
         let board = add_shape(&mut pool, None, frame_type());
         let moved = add_shape(&mut pool, Some(board), rect_type());
@@ -7685,7 +8084,7 @@ mod tests {
 
         let live: Vec<_> = slices_of(&pool, &list)
             .into_iter()
-            .filter(|slice| slice.kind == SliceKind::Live)
+            .filter(|slice| slice.kind == SliceKind::Reading)
             .map(|slice| slice.range)
             .collect();
 
@@ -7700,7 +8099,7 @@ mod tests {
 
     /// A shape that blends with what lies under it reads it, as a blur does.
     #[test]
-    fn a_blending_shape_over_a_dragged_shape_is_drawn_live() {
+    fn a_blending_shape_over_a_dragged_shape_reads_it() {
         let mut pool = ShapesPool::new();
         let board = add_shape(&mut pool, None, frame_type());
         let moved = add_shape(&mut pool, Some(board), rect_type());
@@ -7716,7 +8115,7 @@ mod tests {
             .map(|slice| (slice.range, slice.kind))
             .collect();
 
-        assert!(kinds.contains(&(range_of(&list, over), SliceKind::Live)));
+        assert!(kinds.contains(&(range_of(&list, over), SliceKind::Reading)));
     }
 
     /// Past `MAX_MOVED_SLICES` shapes with nothing in common but the page,
@@ -7851,6 +8250,185 @@ mod tests {
                     fixed: 0
                 }
             )]
+        );
+    }
+
+    /// A reading slice is drawn from images on a tile where what its readers
+    /// read there stays put: away from what moves under it, and from the
+    /// readers under it drawn live.
+    #[test]
+    fn a_reading_slice_is_still_where_nothing_it_reads_changes() {
+        let slice = |start: usize, kind| Slice {
+            range: start..start + 1,
+            ancestors: vec![],
+            kind,
+        };
+        let moved = Uuid::new_v4();
+        let slices = [
+            slice(0, SliceKind::Static),
+            slice(
+                1,
+                SliceKind::Moving {
+                    root: moved,
+                    fixed: 0,
+                },
+            ),
+            slice(2, SliceKind::Reading),
+            slice(3, SliceKind::Reading),
+            slice(4, SliceKind::Reading),
+        ];
+        let changes = [
+            Changes::Nowhere,
+            Changes::WithRoot {
+                root: moved,
+                extent: Rect::from_ltrb(0.0, 0.0, 100.0, 100.0),
+                at: (0.0, 0.0),
+            },
+            Changes::Nowhere,
+            Changes::Nowhere,
+            Changes::Nowhere,
+        ];
+        let reader = |left: f32, right: f32, reach: f32| ReaderArea {
+            id: Uuid::new_v4(),
+            mask: false,
+            paints: Rect::from_ltrb(left, 0.0, right, 100.0),
+            reach,
+        };
+        let readers = [
+            Some(vec![]),
+            Some(vec![]),
+            // Away from the moving shape.
+            Some(vec![reader(200.0, 300.0, 20.0)]),
+            // Its reach meets the moving shape.
+            Some(vec![reader(110.0, 160.0, 20.0)]),
+            // It reads what the one before draws, which is drawn live.
+            Some(vec![reader(170.0, 190.0, 15.0)]),
+        ];
+        let tile = Rect::from_ltrb(0.0, 0.0, 512.0, 512.0);
+
+        assert_eq!(
+            still_readings(&slices, &changes, &readers, tile, |_| true),
+            vec![false, false, true, false, false]
+        );
+        // On a tile away from where it draws, a reader reads nothing there.
+        let far = Rect::from_ltrb(0.0, 1000.0, 512.0, 1512.0);
+        assert_eq!(
+            still_readings(&slices, &changes, &readers, far, |_| true),
+            vec![false, false, true, true, true]
+        );
+        // A reader that does not show on the tile is not drawn there.
+        assert_eq!(
+            still_readings(&slices, &changes, &readers, tile, |_| false),
+            vec![false, false, true, true, true]
+        );
+        // Under something that may change anywhere, nothing is still.
+        let mut anywhere = changes;
+        anywhere[0] = Changes::Anywhere;
+        assert_eq!(
+            still_readings(&slices, &anywhere, &readers, tile, |_| true),
+            vec![false; 5]
+        );
+    }
+
+    /// The fixed image of a reading slice is the tile drawn up to it without
+    /// what moves: its key follows what stays put under it, not what moves.
+    #[test]
+    fn the_fixed_key_of_a_reading_slice_follows_only_what_stays_put() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let under = add_shape(&mut pool, Some(board), group_type());
+        add_shape(&mut pool, Some(under), rect_type());
+        let moved = add_shape(&mut pool, Some(board), group_type());
+        add_shape(&mut pool, Some(moved), rect_type());
+        let over = add_shape(&mut pool, Some(board), rect_type());
+        pool.get_mut(&over)
+            .expect("over")
+            .set_background_blur(background_blur());
+        translate(&mut pool, &[moved], (5.0, 5.0));
+        let fixed_key = |pool: &ShapesPool| {
+            let list = build(pool, &[board]);
+            let cut = prepare_cut(pool, &list, slices_of(pool, &list), 1.0, 256.0);
+            let reading = cut
+                .slices
+                .iter()
+                .position(|slice| slice.kind == SliceKind::Reading)
+                .expect("a reading slice");
+            cut.fixed_keys[reading]
+        };
+        let before = fixed_key(&pool);
+
+        add_shape(&mut pool, Some(moved), rect_type());
+        translate(&mut pool, &[moved], (5.0, 5.0));
+        assert_eq!(fixed_key(&pool), before);
+
+        add_shape(&mut pool, Some(under), rect_type());
+        assert_ne!(fixed_key(&pool), before);
+    }
+
+    /// What a cut needs besides the slices: where each one's pixels change,
+    /// and what the readers of a reading slice draw over and read.
+    #[test]
+    fn a_cut_tells_where_each_slice_changes_and_what_its_readers_read() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let dragged = add_shape(&mut pool, Some(board), group_type());
+        let inside = add_shape(&mut pool, Some(dragged), rect_type());
+        add_shape(&mut pool, Some(dragged), rect_type());
+        let over = add_shape(&mut pool, Some(board), rect_type());
+        for id in [inside, over] {
+            pool.get_mut(&id)
+                .expect("blurred")
+                .set_background_blur(background_blur());
+        }
+        translate(&mut pool, &[dragged], (0.0, 40.0));
+        let list = build(&pool, &[board]);
+
+        let cut = prepare_cut(&pool, &list, slices_of(&pool, &list), 1.0, 256.0);
+
+        let extent = pool.get(&dragged).expect("dragged").extrect(&pool, 1.0);
+        let with_dragged = Changes::WithRoot {
+            root: dragged,
+            extent,
+            at: (0.0, 40.0),
+        };
+        let kinds: Vec<_> = cut.slices.iter().map(|slice| slice.kind).collect();
+        assert_eq!(
+            kinds
+                .iter()
+                .copied()
+                .zip(cut.changes.iter().copied())
+                .collect::<Vec<_>>(),
+            vec![
+                (SliceKind::Static, Changes::Nowhere),
+                (
+                    SliceKind::Moving {
+                        root: dragged,
+                        fixed: 1
+                    },
+                    with_dragged
+                ),
+                // The blur cut out of the dragged group moves with it.
+                (SliceKind::Live, with_dragged),
+                (
+                    SliceKind::Moving {
+                        root: dragged,
+                        fixed: 1
+                    },
+                    with_dragged
+                ),
+                (SliceKind::Reading, Changes::Nowhere),
+            ]
+        );
+        let shape = pool.get(&over).expect("over");
+        let sigma = radius_to_sigma(10.0);
+        assert_eq!(
+            cut.readers[4],
+            Some(vec![ReaderArea {
+                id: over,
+                mask: false,
+                paints: shape.extrect(&pool, 1.0),
+                reach: 3.0 * sigma + 1.0,
+            }])
         );
     }
 
