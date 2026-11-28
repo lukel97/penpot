@@ -21,7 +21,9 @@ mod vector;
 
 use skia_safe::{self as skia, Matrix, RRect, Rect};
 use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use options::RenderOptions;
 pub(crate) use strokes::per_side_stroke_outline;
@@ -514,9 +516,8 @@ fn child_range(list: &[DisplayListItem], span: ItemRange, id: Uuid) -> Option<It
     None
 }
 
-/// Where an interactive transform cuts the display list into three slices:
-/// the items before `range`, `range` itself, and the items after it. Only the
-/// middle one changes while the transform lasts.
+/// The range around everything an interactive transform moves, cut where
+/// slices may start: see `slice_cut`.
 #[derive(Clone, Debug, PartialEq)]
 struct SliceCut {
     /// The items of the shape that holds everything being transformed.
@@ -608,18 +609,29 @@ fn slice_cut(
     Some(SliceCut { range, ancestors })
 }
 
-/// Whether `items` come out differently drawn on their own than drawn over
-/// what lies below them: true when a layer that sits in no other layer blends
-/// with its backdrop. Such items cannot be kept as an image of their own.
-fn reads_backdrop(items: &[DisplayListItem]) -> bool {
+/// The items in `list` that read the pixels drawn under them, each with the
+/// shape whose items hold it: every background blur, and every layer that
+/// blends with its backdrop while no other layer is open. Such items come out
+/// differently when what lies under them changes.
+fn backdrop_readers(list: &[DisplayListItem]) -> Vec<(usize, Uuid)> {
+    let mut readers = Vec::new();
+    // The headers whose ranges are open, with where each one ends.
+    let mut headers: Vec<(Uuid, usize)> = Vec::new();
     // One entry for each open save: whether it is a layer.
     let mut open: Vec<bool> = Vec::new();
-    for item in items {
-        match item {
+    for (index, item) in list.iter().enumerate() {
+        while headers.last().is_some_and(|(_, end)| *end <= index) {
+            headers.pop();
+        }
+        match *item {
+            DisplayListItem::Cull { id, len, .. } => headers.push((id, index + 1 + len as usize)),
+            DisplayListItem::BackgroundBlur { id } => readers.push((index, id)),
             DisplayListItem::SaveClip(_) => open.push(false),
             DisplayListItem::SaveLayer { blend, .. } => {
-                if *blend != skia::BlendMode::SrcOver && !open.contains(&true) {
-                    return true;
+                if blend != skia::BlendMode::SrcOver && !open.contains(&true) {
+                    if let Some((id, _)) = headers.last() {
+                        readers.push((index, *id));
+                    }
                 }
                 open.push(true);
             }
@@ -629,7 +641,7 @@ fn reads_backdrop(items: &[DisplayListItem]) -> bool {
             _ => {}
         }
     }
-    false
+    readers
 }
 
 /// The shapes in `items` that draw a background blur, with the mask flag of
@@ -652,45 +664,484 @@ fn background_blurs(items: &[DisplayListItem]) -> Vec<(Uuid, bool)> {
     blurs
 }
 
-/// How many tiles' slices are kept beyond the tiles in view.
-const SLICED_TILES_SPARE: usize = 8;
+/// Whether `items` paint anything, rather than only open and close the state
+/// of the containers they are in.
+fn paints_items(items: &[DisplayListItem]) -> bool {
+    items.iter().any(|item| {
+        !matches!(
+            item,
+            DisplayListItem::Cull { .. }
+                | DisplayListItem::Open { .. }
+                | DisplayListItem::Close
+                | DisplayListItem::SaveClip(_)
+                | DisplayListItem::SaveLayer { .. }
+                | DisplayListItem::Restore
+        )
+    })
+}
 
 /// Pixels kept around a tile in each slice image.
 const SLICE_BORDER: i32 = 2;
 
-/// The slices of one tile that stay the same while a transform lasts, as
-/// images of the tile. `above` is None when nothing is drawn there.
-#[derive(Clone)]
-struct TileSlices {
-    below: skia::Image,
-    above: Option<skia::Image>,
+/// How many tiles' slice images are kept beyond the tiles in view.
+const SLICED_TILES_SPARE: usize = 8;
+
+/// The most bytes slice images may hold, whatever the view.
+const MAX_SLICE_BYTES: usize = 384 * 1024 * 1024;
+
+/// Most moved shapes that get slices of their own. Past it, as when a layout
+/// moves many siblings, everything moved is drawn live in one slice around
+/// their common ancestor.
+const MAX_MOVED_SLICES: usize = 8;
+
+/// Most live runs among the slices around moved shapes, and inside each
+/// moving slice. Past it, the nearest are joined: see `join_nearest`.
+const MAX_LIVE_RUNS: usize = 4;
+
+/// How a slice of the display list is drawn while an interactive transform
+/// lasts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SliceKind {
+    /// Nothing in it changes: drawn once on each tile and kept as an image.
+    Static,
+    /// Drawn from the list on every frame, as the shapes stand now: what
+    /// moves other than as one piece, and what reads the pixels drawn under
+    /// it once something under it moves.
+    Live,
+    /// Moved as one piece by `root`'s translation: drawn once on each tile of
+    /// its own space, kept as images, and laid down at the current
+    /// translation. Its first `fixed` ancestors stay where they are, so their
+    /// clips apply where it is laid down, not where it is drawn.
+    Moving { root: Uuid, fixed: usize },
 }
 
-/// The slices kept while an interactive transform lasts. They stand for one
-/// cut of one display list at one scale: a change in any of the three drops
-/// every image.
+/// A run of the display list drawn on its own while an interactive transform
+/// lasts.
+#[derive(Clone, Debug, PartialEq)]
+struct Slice {
+    range: ItemRange,
+    /// The headers of the containers `range` starts inside, outermost first.
+    ancestors: Vec<usize>,
+    kind: SliceKind,
+}
+
+/// The headers whose ranges hold the item at `index`, outermost first. A
+/// header at `index` itself is not one of them.
+fn ancestors_at(list: &[DisplayListItem], index: usize) -> Vec<usize> {
+    let mut ancestors = Vec::new();
+    let mut span = 0..list.len();
+    'descend: loop {
+        let mut from = span.start;
+        while let Some((_, range)) = next_header(list, from, span.end) {
+            if range.start >= index {
+                break 'descend;
+            }
+            if index < range.end {
+                ancestors.push(range.start);
+                span = range.start + 1..range.end;
+                continue 'descend;
+            }
+            from = range.end;
+        }
+        break;
+    }
+    ancestors
+}
+
+/// The shape a slice for `id` goes around, with its range: `id` itself, or
+/// the outermost of its ancestors whose own items draw their descendants. A
+/// slice cannot enter a layer halfway, and a bool's path or a group's shadow
+/// would stay behind in another slice.
+fn slice_root(
+    tree: ShapesPoolRef,
+    list: &[DisplayListItem],
+    id: Uuid,
+    shadows: bool,
+) -> Option<(Uuid, ItemRange)> {
+    let mut path = path_from_root(tree, id);
+    let outermost = path.iter().position(|id| {
+        tree.get(id)
+            .is_some_and(|shape| paints_descendants(shape, tree, shadows))
+    });
+    if let Some(index) = outermost {
+        path.truncate(index + 1);
+    }
+    let (root, above_root) = path.split_last()?;
+    let mut span = 0..list.len();
+    for id in above_root {
+        let range = child_range(list, span, *id)?;
+        span = range.start + 1..range.end;
+    }
+    Some((*root, child_range(list, span, *root)?))
+}
+
+/// The translation of a modifier that only moves, in document units.
+fn translation_of(modifier: &Matrix) -> Option<(f32, f32)> {
+    math::is_move_only_matrix(modifier).then(|| (modifier.translate_x(), modifier.translate_y()))
+}
+
+/// What a moved shape's slice covers while an interactive transform lasts.
+struct MovedSpan {
+    range: ItemRange,
+    root: Uuid,
+    /// Whether everything in it moves as one piece by `root`'s translation.
+    rigid: bool,
+    /// The ranges inside it drawn live: what reads the pixels under it.
+    live: Vec<ItemRange>,
+}
+
+/// Cuts `list` into the slices an interactive transform of `moved` draws it
+/// in, in paint order. None when nothing moved is listed.
+///
+/// Each moved shape gets a slice around it (see `slice_root`), moved as one
+/// piece when its modifier only moves it and nothing inside moves another
+/// way. Once anything moves, what comes after it in paint order and reads the
+/// pixels under it is drawn live: inside a moving slice, in a live slice cut
+/// out of it, which moves with it; outside, in a live slice of its own. The
+/// rest is static. Runs that paint nothing get no slice.
+fn partition_slices(
+    tree: ShapesPoolRef,
+    list: &[DisplayListItem],
+    moved: &[Uuid],
+    shadows: bool,
+) -> Option<Vec<Slice>> {
+    let mut spans: Vec<MovedSpan> = Vec::new();
+    if moved.len() > MAX_MOVED_SLICES {
+        // Too many to keep one by one: draw them live, in one span around
+        // their common ancestor, or from the first to the last of them.
+        let range = match slice_cut(tree, list, moved, shadows) {
+            Some(cut) => cut.range,
+            None => {
+                let ranges: Vec<ItemRange> = moved
+                    .iter()
+                    .filter_map(|id| slice_root(tree, list, *id, shadows))
+                    .map(|(_, range)| range)
+                    .collect();
+                let start = ranges.iter().map(|range| range.start).min()?;
+                let end = ranges.iter().map(|range| range.end).max()?;
+                start..end
+            }
+        };
+        spans.push(MovedSpan {
+            range,
+            root: Uuid::nil(),
+            rigid: false,
+            live: Vec::new(),
+        });
+    } else {
+        for id in moved {
+            let Some((root, range)) = slice_root(tree, list, *id, shadows) else {
+                continue;
+            };
+            let rigid = root == *id && tree.get_modifier(id).and_then(translation_of).is_some();
+            spans.push(MovedSpan {
+                range,
+                root,
+                rigid,
+                live: Vec::new(),
+            });
+        }
+    }
+    // Ranges are disjoint or nested. A moved shape inside another one moves
+    // some other way: the outer one is drawn live.
+    spans.sort_by_key(|span| (span.range.start, std::cmp::Reverse(span.range.end)));
+    let mut merged: Vec<MovedSpan> = Vec::new();
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if span.range.start < last.range.end => last.rigid = false,
+            _ => merged.push(span),
+        }
+    }
+    let first_moved = merged.first()?.range.start;
+
+    let mut live: Vec<ItemRange> = Vec::new();
+    for (index, owner) in backdrop_readers(list) {
+        if index < first_moved {
+            continue;
+        }
+        // A reader whose owner the tree cannot place goes live with the
+        // innermost shape listed around it.
+        let range = match slice_root(tree, list, owner, shadows) {
+            Some((_, range)) => range,
+            None => match ancestors_at(list, index).last() {
+                Some(&header) => match list[header] {
+                    DisplayListItem::Cull { len, .. } => header..header + 1 + len as usize,
+                    _ => continue,
+                },
+                None => continue,
+            },
+        };
+        match merged.iter_mut().find(|span| span.range.contains(&index)) {
+            // Moved with the span, but drawn live over what lies under it.
+            Some(span) if range.start > span.range.start && range.end <= span.range.end => {
+                span.live.push(range)
+            }
+            // It reads the backdrop as a whole: nothing in it can be kept.
+            Some(span) => span.rigid = false,
+            None => live.push(range),
+        }
+    }
+    let moved_ranges: Vec<ItemRange> = merged.iter().map(|span| span.range.clone()).collect();
+    let live = join_nearest(outermost(live), MAX_LIVE_RUNS, &moved_ranges);
+    for span in merged.iter_mut() {
+        span.live = join_nearest(
+            outermost(std::mem::take(&mut span.live)),
+            MAX_LIVE_RUNS,
+            &[],
+        );
+        if span
+            .live
+            .iter()
+            .any(|live| live.start <= span.range.start && live.end >= span.range.end)
+        {
+            span.rigid = false;
+        }
+    }
+
+    // The top-level runs that are not static, in paint order. A live run
+    // that holds a moved shape draws it too.
+    enum Run {
+        Live,
+        Moved(MovedSpan),
+    }
+    let mut runs: Vec<(ItemRange, Run)> =
+        live.into_iter().map(|range| (range, Run::Live)).collect();
+    runs.extend(
+        merged
+            .into_iter()
+            .map(|span| (span.range.clone(), Run::Moved(span))),
+    );
+    runs.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
+    let mut outer: Vec<(ItemRange, Run)> = Vec::new();
+    for (range, run) in runs {
+        match outer.last() {
+            Some((last, _)) if range.start < last.end => {}
+            _ => outer.push((range, run)),
+        }
+    }
+
+    let mut slices = Vec::new();
+    let mut push = |range: ItemRange, kind: SliceKind| {
+        if range.is_empty() || !paints_items(&list[range.clone()]) {
+            return;
+        }
+        let ancestors = ancestors_at(list, range.start);
+        let kind = match kind {
+            SliceKind::Moving { root, .. } => SliceKind::Moving {
+                root,
+                fixed: fixed_count(list, &ancestors, root),
+            },
+            kind => kind,
+        };
+        slices.push(Slice {
+            range,
+            ancestors,
+            kind,
+        });
+    };
+    let mut cursor = 0;
+    for (range, run) in outer {
+        push(cursor..range.start, SliceKind::Static);
+        match run {
+            Run::Live => push(range.clone(), SliceKind::Live),
+            Run::Moved(span) if !span.rigid => push(range.clone(), SliceKind::Live),
+            Run::Moved(span) => {
+                let moving = SliceKind::Moving {
+                    root: span.root,
+                    fixed: 0,
+                };
+                let mut inner = span.range.start;
+                for live in span.live {
+                    push(inner..live.start, moving);
+                    push(live.clone(), SliceKind::Live);
+                    inner = live.end;
+                }
+                push(inner..span.range.end, moving);
+            }
+        }
+        cursor = range.end;
+    }
+    push(cursor..list.len(), SliceKind::Static);
+    Some(slices)
+}
+
+/// `ranges` without those nested in others, in order. Ranges of a display
+/// list are disjoint or nested.
+fn outermost(mut ranges: Vec<ItemRange>) -> Vec<ItemRange> {
+    ranges.sort_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+    let mut outer: Vec<ItemRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match outer.last() {
+            Some(last) if range.start < last.end => {}
+            _ => outer.push(range),
+        }
+    }
+    outer
+}
+
+/// Joins the nearest of `runs`, disjoint and in order, until at most `max`
+/// remain. A join takes in the items between, which are then drawn as the
+/// runs are: every slice costs an image on each tile, so many small static
+/// slices between live ones cost more than drawing them live. Two runs with
+/// one of `apart` between them are never joined.
+fn join_nearest(mut runs: Vec<ItemRange>, max: usize, apart: &[ItemRange]) -> Vec<ItemRange> {
+    while runs.len() > max.max(1) {
+        let joinable = |i: &usize| {
+            let (end, start) = (runs[*i].end, runs[*i + 1].start);
+            !apart
+                .iter()
+                .any(|range| range.start >= end && range.end <= start)
+        };
+        let Some(index) = (0..runs.len() - 1)
+            .filter(joinable)
+            .min_by_key(|i| runs[i + 1].start - runs[*i].end)
+        else {
+            break;
+        };
+        let next = runs.remove(index + 1);
+        runs[index].end = next.end;
+    }
+    runs
+}
+
+/// How many of `ancestors` stay put while `root` moves: those outside
+/// `root`'s own range.
+fn fixed_count(list: &[DisplayListItem], ancestors: &[usize], root: Uuid) -> usize {
+    ancestors
+        .iter()
+        .take_while(
+            |header| !matches!(list[**header], DisplayListItem::Cull { id, .. } if id == root),
+        )
+        .count()
+}
+
+/// Feeds `item` to `state`, for keying slices by what they draw.
+fn hash_item(item: &DisplayListItem, state: &mut impl Hasher) {
+    match *item {
+        DisplayListItem::Cull { id, len, mask } => {
+            0u8.hash(state);
+            id.hash(state);
+            len.hash(state);
+            mask.hash(state);
+        }
+        DisplayListItem::Shape { id } => (1u8, id).hash(state),
+        DisplayListItem::Open { id } => (2u8, id).hash(state),
+        DisplayListItem::Close => 3u8.hash(state),
+        DisplayListItem::SaveClip(id) => (4u8, id).hash(state),
+        DisplayListItem::SaveLayer {
+            alpha,
+            blend,
+            filter,
+        } => {
+            5u8.hash(state);
+            alpha.to_bits().hash(state);
+            (blend as i32).hash(state);
+            match filter {
+                LayerFilter::None => 0u8.hash(state),
+                LayerFilter::FrameBlur(id) => (1u8, id).hash(state),
+                LayerFilter::MaskedGroup(id) => (2u8, id).hash(state),
+            }
+        }
+        DisplayListItem::Restore => 6u8.hash(state),
+        DisplayListItem::DropShadow { id } => (7u8, id).hash(state),
+        DisplayListItem::BackgroundBlur { id } => (8u8, id).hash(state),
+        DisplayListItem::Stroke { id } => (9u8, id).hash(state),
+    }
+}
+
+/// What `slice` draws, to key its images by. Two slices with equal keys draw
+/// the same pixels at the same `scale_bits`, wherever the list puts them, so
+/// a moving slice keeps its images while a drop preview reparents it.
+///
+/// A static or live slice is drawn inside its ancestors. A moving one is
+/// drawn inside the ancestors that move with it; those that stay put pass it
+/// only an inherited layer blur and, to a root without fills, their fills.
+fn slice_key(tree: ShapesPoolRef, list: &[DisplayListItem], slice: &Slice, scale_bits: u32) -> u64 {
+    let mut state = DefaultHasher::new();
+    scale_bits.hash(&mut state);
+    let header_id = |header: usize| match list[header] {
+        DisplayListItem::Cull { id, mask, .. } => Some((id, mask)),
+        _ => None,
+    };
+    match slice.kind {
+        SliceKind::Static | SliceKind::Live => {
+            0u8.hash(&mut state);
+            for &header in &slice.ancestors {
+                header_id(header).hash(&mut state);
+            }
+        }
+        SliceKind::Moving { root, fixed } => {
+            1u8.hash(&mut state);
+            root.hash(&mut state);
+            for &header in &slice.ancestors[fixed..] {
+                header_id(header).hash(&mut state);
+            }
+            for &header in &slice.ancestors[..fixed] {
+                let Some(shape) = header_id(header).and_then(|(id, _)| tree.get(&id)) else {
+                    continue;
+                };
+                if let Some(blur) = shape.blur.filter(|blur| !blur.hidden) {
+                    (shape.id, blur.value.to_bits()).hash(&mut state);
+                }
+            }
+            let inherits = tree.get(&root).is_some_and(|shape| shape.inherits_fills());
+            if inherits {
+                if let Some(&header) = slice.ancestors[..fixed].last() {
+                    header_id(header).hash(&mut state);
+                }
+            }
+        }
+    }
+    for item in &list[slice.range.clone()] {
+        hash_item(item, &mut state);
+    }
+    state.finish()
+}
+
+/// An image of a slice on one screen tile, with where it goes on Current.
+/// `None` when the slice paints nothing there. `outset` says how far past the
+/// tile it holds, in device pixels.
+#[derive(Clone)]
+struct KeptImage {
+    image: Option<skia::Image>,
+    origin: (i32, i32),
+    outset: i32,
+}
+
+/// How an interactive transform draws its tiles in slices, and the images it
+/// keeps while the transform lasts.
 #[derive(Default)]
 struct SliceCache {
-    /// The cut, the display list version and the scale the images are for.
-    key: Option<(SliceCut, u64, u32)>,
-    /// Whether that cut can be drawn in slices at all.
-    usable: bool,
-    /// The background blurs above the cut. A tile that shows one is drawn
-    /// in one piece: the blur reads what the middle slice draws.
-    above_blurs: Vec<(Uuid, bool)>,
-    /// Whether the middle slice draws a background blur. Its backdrop
-    /// reaches into the tile's margins, so the image below keeps them.
-    middle_blurs: bool,
-    tiles: HashMap<tiles::Tile, TileSlices>,
+    /// What `slices` were cut for: the display list's version, the moved
+    /// shapes, the scale and whether drop shadows are drawn.
+    cut_for: Option<(u64, u64, u32, bool)>,
+    slices: Vec<Slice>,
+    /// What each slice draws, by its place in `slices`: keys its images.
+    keys: Vec<u64>,
+    /// The background blurs drawn live. Images under one that shows on a
+    /// tile keep the tile's margins, which the blur reads.
+    live_blurs: Vec<(Uuid, bool)>,
+    /// Images of static slices, by slice key and screen tile.
+    images: HashMap<(u64, tiles::Tile), KeptImage>,
+    /// Images of moving slices, by slice key and tile of their own space:
+    /// the document as it stands with the slice's translation taken away.
+    moving: HashMap<(u64, tiles::Tile), Option<skia::Image>>,
 }
 
 impl SliceCache {
     fn clear(&mut self) {
-        self.key = None;
-        self.usable = false;
-        self.above_blurs.clear();
-        self.middle_blurs = false;
-        self.tiles.clear();
+        *self = Self::default();
+    }
+
+    /// The bytes held by every kept image.
+    fn bytes(&self) -> usize {
+        let size = |image: &skia::Image| image.width() as usize * image.height() as usize * 4;
+        self.images
+            .values()
+            .filter_map(|kept| kept.image.as_ref())
+            .chain(self.moving.values().flatten())
+            .map(size)
+            .sum()
     }
 }
 
@@ -897,9 +1348,9 @@ pub(crate) struct RenderState {
     displaylist_valid: bool,
     /// Goes up whenever a build changes the display list's items.
     displaylist_version: u64,
-    /// The cut this render draws its tiles around, when it draws in slices.
-    slice_cut: Option<SliceCut>,
-    /// The slices kept while an interactive transform lasts.
+    /// Whether this render draws its tiles in `slices`.
+    sliced: bool,
+    /// How an interactive transform draws its tiles, and the images it keeps.
     slices: SliceCache,
     pub current_tile: Option<tiles::Tile>,
     pub render_area: Rect,
@@ -957,9 +1408,6 @@ pub(crate) struct RenderState {
     /// (e.g. adding a rect) so the workspace stays visible while only affected
     /// tiles are re-rendered asynchronously.
     pub preserve_target_during_render: bool,
-    /// GPU crops from `Backbuffer` or tile atlas keyed by shape id. Filled on full-frame completion; during
-    /// drag, entries for the moved top-level selection are ensured here
-    pub backbuffer_crop_cache: HashMap<Uuid, InteractiveDragCrop>,
     /// Extrect of each moved shape at the previous interactive frame; reset per gesture.
     pub moving_extrects: HashMap<Uuid, Rect>,
     /// Whether we've already forced a GPU flush+submit before a tile-atlas
@@ -978,136 +1426,7 @@ pub(crate) struct RenderState {
     pub viewport_presented: bool,
 }
 
-#[derive(Clone)]
-pub struct InteractiveDragCrop {
-    pub src_doc_bounds: Rect,
-    pub src_selrect: Rect,
-    /// Viewbox origin (doc-space) at capture time.
-    pub capture_vb_left: f32,
-    pub capture_vb_top: f32,
-    /// Backbuffer pixel origin used for `snapshot_rect` (so we can do 1:1 blits).
-    pub capture_src_left: i32,
-    pub capture_src_top: i32,
-    pub image: skia::Image,
-}
-
-/// Chooses a window inside the full workspace-pixel crop `[0, out_w) × [0, out_h)` with each side
-/// at most `max_side_px` (**without scaling**): centered on the projection of
-/// `viewport_doc ∩ src_doc_bounds`, or on the full crop if that intersection is empty.
-/// `max_side_px` should match [`GpuState::max_texture_size`] (same budget as the atlas).
-#[allow(clippy::too_many_arguments)]
-fn drag_crop_snapshot_window_px(
-    max_side_px: i32,
-    out_w: i32,
-    out_h: i32,
-    viewport_doc: Rect,
-    vb_left: f32,
-    vb_top: f32,
-    scale: f32,
-    src_left_px: i32,
-    src_top_px: i32,
-    src_doc_bounds: Rect,
-) -> (i32, i32, i32, i32) {
-    let cap = max_side_px.max(1);
-    if out_w <= cap && out_h <= cap {
-        return (0, 0, out_w, out_h);
-    }
-    let win_w = out_w.min(cap);
-    let win_h = out_h.min(cap);
-
-    let mut vis = viewport_doc;
-    let has_vis = vis.intersect(src_doc_bounds);
-    let (cx, cy) = if !has_vis || vis.is_empty() {
-        (out_w as f32 * 0.5, out_h as f32 * 0.5)
-    } else {
-        let lx0 = (vis.left - vb_left) * scale - src_left_px as f32;
-        let ly0 = (vis.top - vb_top) * scale - src_top_px as f32;
-        let lx1 = (vis.right - vb_left) * scale - src_left_px as f32;
-        let ly1 = (vis.bottom - vb_top) * scale - src_top_px as f32;
-        ((lx0 + lx1) * 0.5, (ly0 + ly1) * 0.5)
-    };
-
-    let mut ox = (cx - win_w as f32 * 0.5).round() as i32;
-    let mut oy = (cy - win_h as f32 * 0.5).round() as i32;
-    ox = ox.clamp(0, out_w - win_w);
-    oy = oy.clamp(0, out_h - win_h);
-    (ox, oy, win_w, win_h)
-}
-
 impl RenderState {
-    /// Decide whether a top-level node can be served from `backbuffer_crop_cache` during an
-    /// interactive transform (drag/resize/rotate).
-    ///
-    /// We only reuse cached pixels when it is safe and visually correct:
-    /// - **Top-level only**: cache entries are built for direct children of the root.
-    /// - **Moved node**: only allow cache reuse for *pure translations* (no scale/rotate/skew),
-    ///   because other transforms would require resampling and can diverge from the live render.
-    /// - **Other cached nodes**: if the moving bounds overlap this cached crop, invalidate it so
-    ///   we don't show stale content while something moves over/inside it.
-    fn should_use_cached_top_level_during_interactive(
-        &mut self,
-        node_id: Uuid,
-        tree: ShapesPoolRef,
-        moved_ids: &[Uuid],
-        moved_bounds: Option<Rect>,
-    ) -> bool {
-        if !self.backbuffer_crop_cache.contains_key(&node_id) {
-            return false;
-        }
-        let Some(raw) = tree.get_raw(&node_id) else {
-            return false;
-        };
-        if raw.parent_id != Some(Uuid::nil()) {
-            return false;
-        }
-
-        // If this top-level shape itself is being moved, always allow using its cached pixels.
-        // BUT only for pure translations. For non-translation transforms (scale/rotate/skew),
-        // cached pixels won't match the live result (and may require resampling), so render live.
-        if moved_ids.contains(&node_id) {
-            let Some(m) = tree.get_modifier(&node_id) else {
-                return false;
-            };
-            // Only allow using the cached pixels for pure translations.
-            // For non-translation transforms (scale/rotate/skew), cached pixels won't match.
-            // If the transform is the identity means a reflow, we need to redraw as well.
-            if math::identitish(m) || !math::is_move_only_matrix(m) {
-                return false;
-            }
-
-            if !self.backbuffer_crop_cache.contains_key(&node_id) {
-                return false;
-            }
-
-            // Additionally require this node to be safe to serve from a rectangular backbuffer
-            // crop while moving; otherwise it must be rendered live (e.g. text, overflow frames).
-            return tree
-                .get(&node_id)
-                .is_some_and(|s| s.is_safe_for_drag_crop_cache(tree));
-        }
-
-        match moved_bounds {
-            // Something is actually moving/resizing. If the moving content overlaps this
-            // cached crop, do not use the cached pixels for this frame. We intentionally
-            // keep the cache entry: overlap is typically transient during drag, and once
-            // the moving content leaves the area the crop becomes valid again (stationary
-            // shape unchanged).
-            Some(moved) => {
-                let intersects = self
-                    .backbuffer_crop_cache
-                    .get(&node_id)
-                    .is_some_and(|crop| moved.intersects(crop.src_doc_bounds));
-                !intersects
-            }
-
-            // Interactive-transform mode is active but nothing is moving (no modifiers):
-            // e.g. editing a text shape inside this board reflows its content without
-            // changing geometry. The cached crop was captured before the edit, so blitting
-            // it would paint stale pixels over the freshly rendered tiles. Render live.
-            None => false,
-        }
-    }
-
     pub fn try_new(width: i32, height: i32) -> Result<RenderState> {
         // This needs to be done once per WebGL context.
         let sampling_options = get_resources().sampling_options;
@@ -1143,7 +1462,7 @@ impl RenderState {
             displaylist_dirty: HashSet::default(),
             displaylist_valid: false,
             displaylist_version: 0,
-            slice_cut: None,
+            sliced: false,
             slices: SliceCache::default(),
             current_tile: None,
             render_area: Rect::new_empty(),
@@ -1170,7 +1489,6 @@ impl RenderState {
             current_tile_had_shapes: false,
             interactive_target_seeded: false,
             preserve_target_during_render: false,
-            backbuffer_crop_cache: HashMap::default(),
             moving_extrects: HashMap::default(),
             tile_atlas_flushed: false,
             drop_shadows_ops_warmed: false,
@@ -1490,7 +1808,7 @@ impl RenderState {
         self.background_color = color;
         // Tiles bake the background in; old atlas pixels would show on pan/zoom.
         self.surfaces.atlas.clear();
-        self.slices.clear();
+        self.clear_slices();
     }
 
     pub fn set_preview_mode(&mut self, enabled: bool) {
@@ -2543,8 +2861,14 @@ impl RenderState {
 
     pub fn update_render_context(&mut self, tile: tiles::Tile) {
         self.current_tile = Some(tile);
+        self.set_render_area(tiles::get_tile_rect(tile, self.get_scale()));
+    }
+
+    /// Points rendering at `area` of the document: what is culled against,
+    /// and where Current and the shape surfaces draw.
+    fn set_render_area(&mut self, area: Rect) {
         let scale = self.get_scale();
-        self.render_area = tiles::get_tile_rect(tile, scale);
+        self.render_area = area;
         let margins = self.surfaces.margins();
         let margin_w = margins.width as f32 / scale;
         let margin_h = margins.height as f32 / scale;
@@ -2602,202 +2926,6 @@ impl RenderState {
             }
         }
         reach
-    }
-
-    fn rebuild_backbuffer_crop_cache(&mut self, tree: ShapesPoolRef) {
-        self.backbuffer_crop_cache.clear();
-
-        // Collect candidate shapes that are "recortable" and visible in the current viewport.
-
-        // This is intentionally conservative; we only cache shapes that do not overlap with
-        // ANY other candidate to guarantee the pixels under their bounds belong exclusively
-        // to that shape in Backbuffer.
-        let viewport = self.viewbox.area;
-        let scale = self.get_scale();
-        let mut candidates: Vec<(Uuid, Rect, Rect)> = Vec::new(); // (id, doc_bounds, selrect)
-
-        let root_ids: Vec<Uuid> = match tree.get(&Uuid::nil()) {
-            Some(root) => root.children_ids(false),
-            None => Vec::new(),
-        };
-
-        for shape_id in root_ids {
-            let Some(shape) = tree.get(&shape_id) else {
-                continue;
-            };
-            if shape.hidden {
-                continue;
-            }
-
-            let doc_bounds = self.get_cached_extrect(shape, tree, 1.0);
-            if !doc_bounds.intersects(viewport) {
-                continue;
-            }
-
-            // Also require selrect to be visible; used for drag delta placement.
-            let selrect = shape.selrect();
-            if !selrect.intersects(viewport) {
-                continue;
-            }
-
-            candidates.push((shape.id, doc_bounds, selrect));
-        }
-
-        // Filter out any candidate that overlaps with any other candidate.
-        // Sort by left edge so the inner loop can break early once no further
-        // x-overlap is possible, reducing comparisons from O(N²) to O(N log N)
-        // in typical layouts where shapes are spread out.
-        candidates.sort_unstable_by(|a, b| {
-            a.1.left
-                .partial_cmp(&b.1.left)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let n = candidates.len();
-        let mut is_overlapping = vec![false; n];
-        for i in 0..n {
-            for j in (i + 1)..n {
-                if candidates[j].1.left >= candidates[i].1.right {
-                    break; // sorted: no further x-overlap possible for i
-                }
-                if is_overlapping[i] && is_overlapping[j] {
-                    continue; // both already excluded, skip check
-                }
-                if candidates[i].1.intersects(candidates[j].1) {
-                    is_overlapping[i] = true;
-                    is_overlapping[j] = true;
-                }
-            }
-        }
-        let non_overlapping: Vec<(Uuid, Rect, Rect)> = candidates
-            .iter()
-            .zip(is_overlapping.iter())
-            .filter_map(|((id, bounds, selrect), ov)| {
-                if !ov {
-                    Some((*id, *bounds, *selrect))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let vb_left = self.viewbox.area.left;
-        let vb_top = self.viewbox.area.top;
-        let (bb_w, bb_h) = self.surfaces.surface_size(SurfaceId::Backbuffer);
-        let max_snap_px = get_gpu_state().max_texture_size();
-
-        // Snapshot the atlas once for the whole pass so that all shapes sharing
-        // the tile/atlas fallback path reuse the same GPU image rather than each
-        // triggering a separate `image_snapshot` flush.
-        let atlas_snap = self.surfaces.atlas.snapshot_for_drag_crop();
-
-        // Scratch surface reused across all shapes that need the tile/atlas
-        // fallback — avoids one WebGL texture allocation per shape.
-        // Created lazily on first use and grown if a later shape needs more space.
-        let mut scratch_surface: Option<skia::Surface> = None;
-
-        for (id, doc_bounds, selrect) in non_overlapping {
-            let left = ((doc_bounds.left - vb_left) * scale).floor() as i32;
-            let top = ((doc_bounds.top - vb_top) * scale).floor() as i32;
-            let right = ((doc_bounds.right - vb_left) * scale).ceil() as i32;
-            let bottom = ((doc_bounds.bottom - vb_top) * scale).ceil() as i32;
-            if right <= left || bottom <= top {
-                continue;
-            }
-            let src_irect = skia::IRect::new(left, top, right, bottom);
-
-            let src_doc_bounds = Rect::new(
-                src_irect.left as f32 / scale + vb_left,
-                src_irect.top as f32 / scale + vb_top,
-                src_irect.right as f32 / scale + vb_left,
-                src_irect.bottom as f32 / scale + vb_top,
-            );
-
-            let full_w = src_irect.width();
-            let full_h = src_irect.height();
-            let (win_ox, win_oy, win_w, win_h) = drag_crop_snapshot_window_px(
-                max_snap_px,
-                full_w,
-                full_h,
-                viewport,
-                vb_left,
-                vb_top,
-                scale,
-                src_irect.left,
-                src_irect.top,
-                src_doc_bounds,
-            );
-            let window_irect = skia::IRect::new(
-                src_irect.left + win_ox,
-                src_irect.top + win_oy,
-                src_irect.left + win_ox + win_w,
-                src_irect.top + win_oy + win_h,
-            );
-
-            let src_doc_window = Rect::new(
-                window_irect.left as f32 / scale + vb_left,
-                window_irect.top as f32 / scale + vb_top,
-                window_irect.right as f32 / scale + vb_left,
-                window_irect.bottom as f32 / scale + vb_top,
-            );
-
-            let in_backbuffer = window_irect.left >= 0
-                && window_irect.top >= 0
-                && window_irect.right <= bb_w
-                && window_irect.bottom <= bb_h;
-
-            let backbuffer_snap = if in_backbuffer {
-                self.surfaces
-                    .snapshot_rect(SurfaceId::Backbuffer, window_irect)
-            } else {
-                None
-            };
-
-            let image = if let Some(img) = backbuffer_snap {
-                img
-            } else {
-                // Ensure the scratch surface is large enough for this window.
-                // Grow (reallocate) only when necessary so that the common case
-                // of similarly-sized shapes pays zero extra allocation cost.
-                let needs_alloc = scratch_surface
-                    .as_ref()
-                    .is_none_or(|s| s.width() < win_w || s.height() < win_h);
-                if needs_alloc {
-                    scratch_surface = get_gpu_state()
-                        .create_surface_with_isize(skia::ISize::new(win_w, win_h))
-                        .ok();
-                }
-                let Some(scratch) = scratch_surface.as_mut() else {
-                    continue;
-                };
-                let Some(img) = self.surfaces.try_snapshot_doc_rect_from_tiles_and_atlas(
-                    scratch,
-                    atlas_snap.as_ref(),
-                    src_doc_window,
-                    window_irect,
-                    win_w,
-                    win_h,
-                    vb_left,
-                    vb_top,
-                    scale,
-                ) else {
-                    continue;
-                };
-                img
-            };
-
-            self.backbuffer_crop_cache.insert(
-                id,
-                InteractiveDragCrop {
-                    src_doc_bounds: src_doc_window,
-                    src_selrect: selrect,
-                    capture_vb_left: vb_left,
-                    capture_vb_top: vb_top,
-                    capture_src_left: window_irect.left,
-                    capture_src_top: window_irect.top,
-                    image,
-                },
-            );
-        }
     }
 
     pub fn render_from_cache(&mut self, shapes: ShapesPoolRef) {
@@ -3068,8 +3196,6 @@ impl RenderState {
             FrameType::ViewportReady => {
                 // Visible tiles are done: present now so the user sees the
                 // viewport without waiting for interest-ring pre-render.
-                // Defer crop-cache rebuild to Full — it is expensive on large
-                // HiDPI viewports and is not needed until the next drag.
                 self.present_frame(tree);
                 self.viewport_presented = true;
                 wapi::notify_tiles_render_complete!();
@@ -3078,17 +3204,9 @@ impl RenderState {
             FrameType::Full => {
                 if !self.viewport_presented {
                     // A full-quality frame is now complete (no early viewport
-                    // present). Rebuild crop cache and present.
-                    if !self.options.is_interactive_transform() {
-                        self.rebuild_backbuffer_crop_cache(tree);
-                    }
+                    // present).
                     self.present_frame(tree);
                     wapi::notify_tiles_render_complete!();
-                } else if !self.options.is_interactive_transform() {
-                    // Interest fill finished after ViewportReady. Backbuffer
-                    // still holds the viewport compose; rebuild crop cache
-                    // off the sharp-snap frame.
-                    self.rebuild_backbuffer_crop_cache(tree);
                 }
                 performance::end_measure!("render");
             }
@@ -4471,48 +4589,6 @@ impl RenderState {
             target_surface = SurfaceId::Export;
         }
 
-        // During interactive transforms we compute the union of the current bounds of all
-        // modified shapes (doc-space @ 100% zoom, scale=1.0). This is used as a cheap overlap
-        // guard to decide when cached top-level crops are unsafe to reuse (something is moving
-        // over/inside them), without doing expensive ancestor walks per node.
-        //
-        // `modifier_ids` is pre-computed once here and reused throughout the loop to avoid
-        // repeated allocations (formerly O(N_shapes) HashMap builds) per node.
-        let modifier_ids = tree.modifier_ids();
-        let moved_bounds = if self.options.is_interactive_transform() && !modifier_ids.is_empty() {
-            let mut acc: Option<Rect> = None;
-            for id in modifier_ids.iter() {
-                // Current (post-modifier) bounds
-                if let Some(s) = tree.get(id) {
-                    let r = self.get_cached_extrect(s, tree, 1.0);
-                    acc = Some(match acc {
-                        None => r,
-                        Some(mut prev) => {
-                            prev.join(r);
-                            prev
-                        }
-                    });
-                }
-
-                // Pre-modifier bounds: important so cached top-level crops that still contain the
-                // shape at its original position are considered "unsafe" even after the shape
-                // has moved away (e.g. dragging a child out of a clipped frame).
-                if let Some(raw) = tree.get_raw(id) {
-                    let r0 = self.get_cached_extrect(raw, tree, 1.0);
-                    acc = Some(match acc {
-                        None => r0,
-                        Some(mut prev) => {
-                            prev.join(r0);
-                            prev
-                        }
-                    });
-                }
-            }
-            acc
-        } else {
-            None
-        };
-
         while let Some(node_render_state) = self.pending_nodes.pop() {
             let node_id = node_render_state.id;
             let visited_children = node_render_state.visited_children;
@@ -4610,82 +4686,6 @@ impl RenderState {
                 }
 
                 if !is_visible {
-                    continue;
-                }
-            }
-
-            // Interactive drag cache: if this node is cacheable during interactive transform,
-            // draw it directly from Backbuffer crop on the current tile surface and skip
-            // traversing/rendering the subtree.
-            if self.options.is_interactive_transform() {
-                let use_cached = self.should_use_cached_top_level_during_interactive(
-                    node_id,
-                    tree,
-                    modifier_ids,
-                    moved_bounds,
-                );
-
-                if use_cached {
-                    if let Some(crop) = self.backbuffer_crop_cache.get(&node_id).cloned() {
-                        self.surfaces.canvas(target_surface).save();
-                        self.surfaces.canvas(target_surface).reset_matrix();
-
-                        if let Some(clips) = clip_bounds.as_ref() {
-                            let antialias = element
-                                .should_use_antialias(scale, self.options.antialias_threshold);
-                            self.clip_target_surface_to_stack(
-                                clips,
-                                target_surface,
-                                scale,
-                                antialias,
-                            );
-                        }
-
-                        let crop_image = &crop.image;
-                        let crop_src_selrect = crop.src_selrect;
-
-                        let cur_selrect = tree.get(&node_id).map(|s| s.selrect());
-                        let (dx, dy) = match cur_selrect {
-                            Some(cur) => (
-                                cur.left - crop_src_selrect.left,
-                                cur.top - crop_src_selrect.top,
-                            ),
-                            None => (0.0, 0.0),
-                        };
-                        let translation = self
-                            .surfaces
-                            .get_render_context_translation(self.render_area, scale);
-
-                        let canvas = self.surfaces.canvas(target_surface);
-                        // If the crop includes shadows/blur (extrect pixels outside the fill/stroke
-                        // silhouette), do NOT apply the silhouette clip or we'd cut those pixels.
-                        let should_clip_crop = element.shadows.is_empty() && element.blur.is_none();
-                        if should_clip_crop {
-                            if let Some(clip_path) = element.drag_crop_clip_path() {
-                                let mut doc_to_tile = Matrix::new_identity();
-                                // Map document-space coordinates into tile pixels.
-                                // Rendering surfaces apply: scale(scale) then translate(translation) in doc units.
-                                // Equivalent point mapping: (doc + translation) * scale.
-                                doc_to_tile.post_translate((translation.0, translation.1));
-                                doc_to_tile.post_scale((scale, scale), None);
-                                let clip_path = clip_path.make_transform(&doc_to_tile);
-                                canvas.clip_path(&clip_path, skia::ClipOp::Intersect, true);
-                            }
-                        }
-                        let doc_left =
-                            crop.capture_vb_left + (crop.capture_src_left as f32 / scale) + dx;
-                        let doc_top =
-                            crop.capture_vb_top + (crop.capture_src_top as f32 / scale) + dy;
-
-                        let x = (doc_left + translation.0) * scale;
-                        let y = (doc_top + translation.1) * scale;
-                        let bw = crop_image.width() as f32;
-                        let bh = crop_image.height() as f32;
-                        let dst = skia::Rect::from_xywh(x, y, bw, bh);
-                        canvas.draw_image_rect(crop_image, None, dst, &skia::Paint::default());
-
-                        canvas.restore();
-                    }
                     continue;
                 }
             }
@@ -4969,53 +4969,87 @@ impl RenderState {
     /// Drops the slices kept for an interactive transform.
     pub fn clear_slices(&mut self) {
         self.slices.clear();
-        self.slice_cut = None;
+        self.sliced = false;
     }
 
-    /// Decides whether this render draws its tiles in slices, and drops the
-    /// kept slices when they no longer match.
+    /// Decides whether this render draws its tiles in slices, and cuts the
+    /// display list again when the list, the moved shapes, the scale or the
+    /// drop shadows changed. Kept images stay through a new cut: they are
+    /// keyed by what they draw.
     ///
-    /// Only an interactive transform is sliced. Two things above the cut read
-    /// pixels from the slices under them: a layer that blends with its
-    /// backdrop, which stops slicing, and a background blur, which makes the
-    /// tiles it shows in draw in one piece. A drop shadow is drawn from its
-    /// own shape, and the cut keeps clear of those cast by children.
+    /// Only an interactive transform is sliced.
     fn update_slices(&mut self, tree: ShapesPoolRef) {
-        self.slice_cut = None;
+        self.sliced = false;
         if !self.options.is_interactive_transform()
             || self.viewer_masked_pass()
             || !self.displaylist_valid
         {
             return;
         }
-        let shadows = !self.should_skip_drop_shadows();
-        let Some(cut) = slice_cut(tree, &self.displaylist, tree.modifier_ids(), shadows) else {
+        let moved = tree.modifier_ids();
+        if moved.is_empty() {
             return;
-        };
-        let key = (cut, self.displaylist_version, self.get_scale().to_bits());
-        if self.slices.key.as_ref() != Some(&key) {
-            let (middle, above) = (
-                &self.displaylist[key.0.range.clone()],
-                &self.displaylist[key.0.range.end..],
-            );
-            self.slices.tiles.clear();
-            self.slices.usable = !reads_backdrop(above);
-            self.slices.above_blurs = background_blurs(above);
-            self.slices.middle_blurs = !background_blurs(middle).is_empty();
-            self.slices.key = Some(key);
         }
-        if self.slices.usable {
-            self.slice_cut = self.slices.key.as_ref().map(|key| key.0.clone());
+        let shadows = !self.should_skip_drop_shadows();
+        let scale_bits = self.get_scale().to_bits();
+        // The moved shapes come in no fixed order. Whether each one only
+        // moves decides whether its slice is kept, so it keys the cut too.
+        let moved_key = moved.iter().fold(0u64, |key, id| {
+            let mut state = DefaultHasher::new();
+            id.hash(&mut state);
+            tree.get_modifier(id)
+                .and_then(translation_of)
+                .is_some()
+                .hash(&mut state);
+            key.wrapping_add(state.finish())
+        });
+        let cut_for = (self.displaylist_version, moved_key, scale_bits, shadows);
+        if self.slices.cut_for != Some(cut_for) {
+            if self
+                .slices
+                .cut_for
+                .is_some_and(|(_, _, bits, _)| bits != scale_bits)
+            {
+                self.slices.images.clear();
+                self.slices.moving.clear();
+            }
+            let slices =
+                partition_slices(tree, &self.displaylist, moved, shadows).unwrap_or_default();
+            self.slices.keys = slices
+                .iter()
+                .map(|slice| slice_key(tree, &self.displaylist, slice, scale_bits))
+                .collect();
+            self.slices.live_blurs = slices
+                .iter()
+                .filter(|slice| slice.kind == SliceKind::Live)
+                .flat_map(|slice| background_blurs(&self.displaylist[slice.range.clone()]))
+                .collect();
+            self.slices.slices = slices;
+            self.slices.cut_for = Some(cut_for);
         }
+        self.sliced = !self.slices.slices.is_empty();
     }
 
-    /// Renders `range` of the display list on Current for the current tile.
+    /// Renders `range` of the display list on Current. See `render_slice_from`.
+    fn render_slice(&mut self, tree: ShapesPoolRef, ancestors: &[usize], range: ItemRange) -> bool {
+        self.render_slice_from(tree, ancestors, 0, range)
+    }
+
+    /// Renders `range` of the display list on Current for the render area.
     ///
     /// `ancestors` are the headers of the containers that `range` starts
     /// inside. Each is entered first, its state and its clip but not its own
-    /// painting, unless the tile culls it. Whatever is still open at the end
-    /// is closed. Returns whether anything was drawn.
-    fn render_slice(&mut self, tree: ShapesPoolRef, ancestors: &[usize], range: ItemRange) -> bool {
+    /// painting, unless the area culls it. The first `clips_from` are entered
+    /// for their state alone and never culled: their clips apply where the
+    /// result is laid down. Whatever is still open at the end is closed.
+    /// Returns whether anything was drawn.
+    fn render_slice_from(
+        &mut self,
+        tree: ShapesPoolRef,
+        ancestors: &[usize],
+        clips_from: usize,
+        range: ItemRange,
+    ) -> bool {
         let saves = self.surfaces.canvas(SurfaceId::Current).save_count();
         let stacks = (
             self.group_reach.len(),
@@ -5024,12 +5058,13 @@ impl RenderState {
         );
 
         let mut next = range.start;
-        for &header in ancestors {
+        for (depth, &header) in ancestors.iter().enumerate() {
             let DisplayListItem::Cull { id, len, mask } = self.displaylist[header] else {
                 break;
             };
-            if self.culls_shape(tree, &id, mask) {
-                // Nothing under it shows in this tile: go on after it.
+            let clipped = depth >= clips_from;
+            if clipped && self.culls_shape(tree, &id, mask) {
+                // Nothing under it shows in this area: go on after it.
                 next = next.max(header + 1 + len as usize);
                 break;
             }
@@ -5037,7 +5072,10 @@ impl RenderState {
             for index in header + 1..self.displaylist.len() {
                 match self.displaylist[index] {
                     DisplayListItem::Cull { .. } => break,
-                    item @ (DisplayListItem::Open { .. } | DisplayListItem::SaveClip(_)) => {
+                    item @ DisplayListItem::Open { .. } => {
+                        self.render_displaylistitem(tree, SurfaceId::Current, item);
+                    }
+                    item @ DisplayListItem::SaveClip(_) if clipped => {
                         self.render_displaylistitem(tree, SurfaceId::Current, item);
                     }
                     _ => {}
@@ -5077,103 +5115,386 @@ impl RenderState {
         drew
     }
 
-    /// Draws the current tile on Current from three slices of the display
-    /// list. The slices below and above the cut are drawn once and kept as
-    /// images. The middle one holds the shapes being transformed and is drawn
-    /// every time, straight over the image of what lies below.
-    fn render_tile_in_slices(&mut self, tree: ShapesPoolRef, tile: tiles::Tile, cut: &SliceCut) {
-        let end = self.displaylist.len();
-        if self
-            .slices
-            .above_blurs
-            .iter()
-            .any(|(id, mask)| !self.culls_shape(tree, id, *mask))
-        {
+    /// Draws the current tile on Current from the slices of the display list,
+    /// bottom to top: static ones from images kept per tile, moving ones from
+    /// images kept in their own space and laid down at their translation, and
+    /// live ones from the list. The images the tile misses are taken first.
+    /// When one cannot be taken, the tile is drawn in one piece.
+    fn render_tile_in_slices(&mut self, tree: ShapesPoolRef, tile: tiles::Tile) {
+        let slices = std::mem::take(&mut self.slices.slices);
+        let keys = std::mem::take(&mut self.slices.keys);
+        let composed = self.compose_tile_slices(tree, tile, &slices, &keys);
+        self.slices.slices = slices;
+        self.slices.keys = keys;
+        if !composed {
+            let end = self.displaylist.len();
+            self.surfaces
+                .canvas(SurfaceId::Current)
+                .clear(self.background_color);
             self.render_slice(tree, &[], 0..end);
-            return;
         }
-        // The tile is copied to the screen with filtering, which reads a
-        // pixel past its edge: keep a border around it, or the edge row blends
-        // with whatever the margin holds.
-        let drawable = self
+        self.trim_slice_images(tree);
+    }
+
+    /// How far past the current tile the background blurs drawn live on it
+    /// read, in whole device pixels, up to the tile's margin.
+    fn live_blur_reach(&self, tree: ShapesPoolRef) -> i32 {
+        let scale = self.get_scale();
+        let margin = self.surfaces.margins().width as f32;
+        let mut reach = 0.0f32;
+        for (id, mask) in &self.slices.live_blurs {
+            if self.culls_shape(tree, id, *mask) {
+                continue;
+            }
+            let Some(blur) = tree
+                .get(id)
+                .and_then(|shape| shape.visible_background_blur())
+            else {
+                continue;
+            };
+            let sigma = Self::background_blur_sigma(blur, scale, Some(margin));
+            reach = reach.max((3.0 * sigma + 1.0).min(margin));
+        }
+        reach.ceil() as i32
+    }
+
+    fn compose_tile_slices(
+        &mut self,
+        tree: ShapesPoolRef,
+        tile: tiles::Tile,
+        slices: &[Slice],
+        keys: &[u64],
+    ) -> bool {
+        if slices.is_empty() {
+            return false;
+        }
+        // An image holds the tile and a border: the tile is copied to the
+        // screen with filtering, which reads a pixel past its edge. A blur
+        // drawn live on this tile reads further, into the tile's margins, so
+        // the images under it keep as much of them as it reaches.
+        let outset = SLICE_BORDER + self.live_blur_reach(tree);
+        let wanted = self
             .surfaces
             .tile_drawable_rect()
-            .with_outset((SLICE_BORDER, SLICE_BORDER));
-        let origin = (drawable.left as f32, drawable.top as f32);
-        // A background blur in the middle slice reads the margins too.
-        let below_rect = if self.slices.middle_blurs {
-            self.surfaces.tile_surface_rect()
-        } else {
-            drawable
+            .with_outset((outset, outset));
+        let Some(rect) = skia::IRect::intersect(&wanted, &self.surfaces.tile_surface_rect()) else {
+            return false;
         };
-        let below_origin = (below_rect.left as f32, below_rect.top as f32);
+        // A moving slice whose modifier no longer only moves it is drawn live.
+        let translations: Vec<Option<(f32, f32)>> = slices
+            .iter()
+            .map(|slice| match slice.kind {
+                SliceKind::Moving { root, .. } => tree.get_modifier(&root).and_then(translation_of),
+                _ => None,
+            })
+            .collect();
 
-        let above = match self.slices.tiles.get(&tile).cloned() {
-            Some(kept) => {
-                let mut replace = skia::Paint::default();
-                replace.set_blend_mode(skia::BlendMode::Src);
-                self.surfaces.canvas(SurfaceId::Current).draw_image(
-                    &kept.below,
-                    below_origin,
-                    Some(&replace),
-                );
-                kept.above
-            }
-            None => {
-                // Above goes first, on an empty surface, so that below can
-                // stay on Current for this frame once its image is taken.
-                self.surfaces
-                    .canvas(SurfaceId::Current)
-                    .clear(skia::Color::TRANSPARENT);
-                let drew_above = self.render_slice(tree, &cut.ancestors, cut.range.end..end);
-                let above = drew_above
-                    .then(|| self.surfaces.snapshot_rect(SurfaceId::Current, drawable))
-                    .flatten();
-                self.surfaces
-                    .canvas(SurfaceId::Current)
-                    .clear(self.background_color);
-                if drew_above && above.is_none() {
-                    // No image could be taken of it: draw the tile in one piece.
-                    self.render_slice(tree, &[], 0..end);
-                    return;
-                }
-                self.render_slice(tree, &[], 0..cut.range.start);
-                if let Some(below) = self.surfaces.snapshot_rect(SurfaceId::Current, below_rect) {
-                    self.keep_tile_slices(
-                        tile,
-                        TileSlices {
-                            below,
-                            above: above.clone(),
+        // Take the images this tile misses, each on an empty Current.
+        for ((slice, &key), translation) in slices.iter().zip(keys).zip(&translations) {
+            match (slice.kind, translation) {
+                (SliceKind::Static, _) => {
+                    let kept = self
+                        .slices
+                        .images
+                        .get(&(key, tile))
+                        .is_some_and(|kept| kept.outset >= outset);
+                    if kept {
+                        continue;
+                    }
+                    // The first slice holds what lies under everything: the
+                    // background, which what reads its backdrop there reads.
+                    let first = slice.range.start == 0;
+                    let ground = if first {
+                        self.background_color
+                    } else {
+                        skia::Color::TRANSPARENT
+                    };
+                    self.surfaces.canvas(SurfaceId::Current).clear(ground);
+                    let painted = self.render_slice(tree, &slice.ancestors, slice.range.clone());
+                    let image = if painted {
+                        let Some(image) = self.surfaces.snapshot_rect(SurfaceId::Current, rect)
+                        else {
+                            return false;
+                        };
+                        Some(image)
+                    } else {
+                        None
+                    };
+                    self.slices.images.insert(
+                        (key, tile),
+                        KeptImage {
+                            image,
+                            origin: (rect.left, rect.top),
+                            outset,
                         },
                     );
                 }
-                above
+                (SliceKind::Moving { root, fixed }, Some(translation)) => {
+                    // What the slice draws lies in its root's bounds: tiles
+                    // of its own space away from them hold nothing.
+                    let reach = tree.get(&root).map(|shape| {
+                        let scale = self.get_scale();
+                        shape
+                            .extrect(tree, scale)
+                            .with_offset((-translation.0, -translation.1))
+                            .with_outset((1.0 / scale, 1.0 / scale))
+                    });
+                    let mut drew_own_space = false;
+                    for own in self.own_tiles_under(rect, *translation) {
+                        if self.slices.moving.contains_key(&(key, own)) {
+                            continue;
+                        }
+                        let own_rect = tiles::get_tile_rect(own, self.get_scale());
+                        if reach.is_some_and(|reach| !reach.intersects(own_rect)) {
+                            self.slices.moving.insert((key, own), None);
+                            continue;
+                        }
+                        drew_own_space = true;
+                        let image = self.draw_own_tile(tree, slice, fixed, own, *translation);
+                        let Some(image) = image else {
+                            self.update_render_context(tile);
+                            return false;
+                        };
+                        self.slices.moving.insert((key, own), image);
+                    }
+                    // Drawing in its own space moved the render area: the
+                    // slices after this one are drawn on the tile again.
+                    if drew_own_space {
+                        self.update_render_context(tile);
+                    }
+                }
+                _ => {}
             }
-        };
-
-        self.render_slice(tree, &cut.ancestors, cut.range.clone());
-        if let Some(above) = above {
-            self.surfaces
-                .canvas(SurfaceId::Current)
-                .draw_image(&above, origin, None);
         }
+
+        // Lay the slices down, bottom to top.
+        self.surfaces
+            .canvas(SurfaceId::Current)
+            .clear(self.background_color);
+        for ((slice, &key), translation) in slices.iter().zip(keys).zip(&translations) {
+            let laid = match (slice.kind, translation) {
+                (SliceKind::Static, _) => match self.slices.images.get(&(key, tile)).cloned() {
+                    Some(kept) => {
+                        if let Some(image) = kept.image {
+                            let origin = (kept.origin.0 as f32, kept.origin.1 as f32);
+                            // The first slice holds the background already.
+                            let mut paint = skia::Paint::default();
+                            if slice.range.start == 0 {
+                                paint.set_blend_mode(skia::BlendMode::Src);
+                            }
+                            self.surfaces.canvas(SurfaceId::Current).draw_image(
+                                &image,
+                                origin,
+                                Some(&paint),
+                            );
+                        }
+                        true
+                    }
+                    None => false,
+                },
+                (SliceKind::Moving { fixed, .. }, Some(translation)) => {
+                    self.lay_down_moving(tree, slice, fixed, key, rect, *translation)
+                }
+                _ => false,
+            };
+            if !laid {
+                self.render_slice(tree, &slice.ancestors, slice.range.clone());
+            }
+        }
+        true
     }
 
-    /// Keeps a tile's slices, making room first. Each image is a texture the
-    /// size of a tile, so the cache holds little more than the tiles in view.
-    fn keep_tile_slices(&mut self, tile: tiles::Tile, slices: TileSlices) {
-        let in_view = self.pending_tiles.tile_rect;
-        let columns = (in_view.x2() - in_view.x1() + 1).max(0) as usize;
-        let rows = (in_view.y2() - in_view.y1() + 1).max(0) as usize;
-        if self.slices.tiles.len() >= columns * rows + SLICED_TILES_SPARE {
-            self.slices
-                .tiles
-                .retain(|tile, _| self.tile_viewbox.is_visible(tile));
+    /// A translation as Current's pixels show it, rounded to whole pixels.
+    fn device_offset(&self, translation: (f32, f32)) -> (f32, f32) {
+        let scale = self.get_scale();
+        (
+            (translation.0 * scale).round(),
+            (translation.1 * scale).round(),
+        )
+    }
+
+    /// The tiles of a moving slice's own space that `rect` of Current shows
+    /// once the slice is laid down at `translation`.
+    fn own_tiles_under(&self, rect: skia::IRect, translation: (f32, f32)) -> Vec<tiles::Tile> {
+        let scale = self.get_scale();
+        let margins = self.surfaces.margins();
+        let (dx, dy) = self.device_offset(translation);
+        // Current's pixel `at` shows the render area's corner plus
+        // (at - margin) / scale of the document.
+        let doc = |at: i32, margin: i32, corner: f32, offset: f32| {
+            corner + ((at - margin) as f32 - offset) / scale
+        };
+        let area = Rect::from_ltrb(
+            doc(rect.left, margins.width, self.render_area.left, dx),
+            doc(rect.top, margins.height, self.render_area.top, dy),
+            doc(rect.right - 1, margins.width, self.render_area.left, dx),
+            doc(rect.bottom - 1, margins.height, self.render_area.top, dy),
+        );
+        tiles::get_tiles_for_rect(area, tiles::get_tile_size(scale))
+            .iter(true)
+            .collect()
+    }
+
+    /// Where the image of an own-space tile goes on Current once its slice is
+    /// laid down at `translation`.
+    fn own_tile_origin(&self, own: tiles::Tile, translation: (f32, f32)) -> (f32, f32) {
+        let scale = self.get_scale();
+        let margins = self.surfaces.margins();
+        let (dx, dy) = self.device_offset(translation);
+        let rect = tiles::get_tile_rect(own, scale);
+        (
+            ((rect.left - self.render_area.left) * scale).round() + dx + margins.width as f32,
+            ((rect.top - self.render_area.top) * scale).round() + dy + margins.height as f32,
+        )
+    }
+
+    /// Draws one tile of a moving slice's own space and takes its image. The
+    /// slice is drawn where it stands now, at `translation`, so the render
+    /// area moves with it. Its containers that stay put are entered for their
+    /// state alone. None when the image cannot be taken; `Some(None)` when the
+    /// slice paints nothing there.
+    fn draw_own_tile(
+        &mut self,
+        tree: ShapesPoolRef,
+        slice: &Slice,
+        fixed: usize,
+        own: tiles::Tile,
+        translation: (f32, f32),
+    ) -> Option<Option<skia::Image>> {
+        let area = tiles::get_tile_rect(own, self.get_scale()).with_offset(translation);
+        self.set_render_area(area);
+        self.surfaces
+            .canvas(SurfaceId::Current)
+            .clear(skia::Color::TRANSPARENT);
+        if !self.render_slice_from(tree, &slice.ancestors, fixed, slice.range.clone()) {
+            return Some(None);
         }
-        if self.slices.tiles.len() >= columns * rows + SLICED_TILES_SPARE {
-            self.slices.tiles.clear();
+        let drawable = self.surfaces.tile_drawable_rect();
+        self.surfaces
+            .snapshot_rect(SurfaceId::Current, drawable)
+            .map(Some)
+    }
+
+    /// Lays a moving slice down on Current from the images of its own space,
+    /// at `translation` rounded to whole pixels, inside the clips of the
+    /// containers that stay put. False when an image it needs is missing.
+    fn lay_down_moving(
+        &mut self,
+        tree: ShapesPoolRef,
+        slice: &Slice,
+        fixed: usize,
+        key: u64,
+        rect: skia::IRect,
+        translation: (f32, f32),
+    ) -> bool {
+        let owns = self.own_tiles_under(rect, translation);
+        if owns
+            .iter()
+            .any(|own| !self.slices.moving.contains_key(&(key, *own)))
+        {
+            return false;
         }
-        self.slices.tiles.insert(tile, slices);
+        let saves = self.surfaces.canvas(SurfaceId::Current).save_count();
+        if self.enter_clips(tree, &slice.ancestors[..fixed]) {
+            self.surfaces
+                .canvas(SurfaceId::Current)
+                .clip_irect(rect, skia::ClipOp::Intersect);
+            for own in owns {
+                let Some(Some(image)) = self.slices.moving.get(&(key, own)).cloned() else {
+                    continue;
+                };
+                let origin = self.own_tile_origin(own, translation);
+                self.surfaces
+                    .canvas(SurfaceId::Current)
+                    .draw_image(&image, origin, None);
+            }
+        }
+        self.surfaces
+            .canvas(SurfaceId::Current)
+            .restore_to_count(saves);
+        true
+    }
+
+    /// Enters on Current the clips of the containers whose headers are
+    /// `ancestors`. False when the render area culls one of them: nothing
+    /// inside it shows. The caller restores the saves.
+    fn enter_clips(&mut self, tree: ShapesPoolRef, ancestors: &[usize]) -> bool {
+        for &header in ancestors {
+            let DisplayListItem::Cull { id, mask, .. } = self.displaylist[header] else {
+                return false;
+            };
+            if self.culls_shape(tree, &id, mask) {
+                return false;
+            }
+            for index in header + 1..self.displaylist.len() {
+                match self.displaylist[index] {
+                    DisplayListItem::Cull { .. } => break,
+                    item @ DisplayListItem::SaveClip(_) => {
+                        self.render_displaylistitem(tree, SurfaceId::Current, item);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    /// Keeps the slice images within budget, a tile's worth for each slice
+    /// on every tile in view and some spare, up to `MAX_SLICE_BYTES`. Drops
+    /// first the images of slices no longer cut, then those out of view. When
+    /// the images in view alone go over, keeping them would only redraw them
+    /// every frame: slicing stops until the slices are cut again.
+    fn trim_slice_images(&mut self, tree: ShapesPoolRef) {
+        let side = tiles::TILE_SIZE as usize + 2 * SLICE_BORDER as usize;
+        let in_view = self.tile_viewbox.visible_rect.len().max(0) as usize;
+        let slices = self.slices.slices.len().max(1);
+        let budget =
+            ((in_view + SLICED_TILES_SPARE) * slices * side * side * 4).min(MAX_SLICE_BYTES);
+        if self.slices.bytes() <= budget {
+            return;
+        }
+        let keys: HashSet<u64> = self.slices.keys.iter().copied().collect();
+        self.slices.images.retain(|(key, _), _| keys.contains(key));
+        self.slices.moving.retain(|(key, _), _| keys.contains(key));
+        if self.slices.bytes() <= budget {
+            return;
+        }
+        let viewbox = &self.tile_viewbox;
+        self.slices
+            .images
+            .retain(|(_, tile), _| viewbox.is_visible(tile));
+        // A tile of a moving slice's own space is in view when, laid down at
+        // the slice's translation, it meets the view.
+        let scale = self.get_scale();
+        let view = self.viewbox.area;
+        let translations: HashMap<u64, (f32, f32)> = self
+            .slices
+            .slices
+            .iter()
+            .zip(&self.slices.keys)
+            .filter_map(|(slice, key)| match slice.kind {
+                SliceKind::Moving { root, .. } => tree
+                    .get_modifier(&root)
+                    .and_then(translation_of)
+                    .map(|translation| (*key, translation)),
+                _ => None,
+            })
+            .collect();
+        self.slices.moving.retain(|(key, own), _| {
+            translations.get(key).is_some_and(|translation| {
+                tiles::get_tile_rect(*own, scale)
+                    .with_offset(*translation)
+                    .intersects(view)
+            })
+        });
+        if self.slices.bytes() <= budget {
+            return;
+        }
+        self.slices.images.clear();
+        self.slices.moving.clear();
+        self.slices.slices.clear();
+        self.slices.keys.clear();
+        self.sliced = false;
     }
 
     /// The focused shapes in paint order, as roots. A focused shape inside
@@ -5245,12 +5566,9 @@ impl RenderState {
                     let mut iteration = 0;
                     // An interactive transform draws a fresh tile in slices,
                     // in one go: its visible tiles never yield.
-                    if self.cur_displaylistitem == 0 {
-                        if let Some(cut) = self.slice_cut.take() {
-                            self.render_tile_in_slices(tree, current_tile, &cut);
-                            self.slice_cut = Some(cut);
-                            self.cur_displaylistitem = self.displaylist.len();
-                        }
+                    if self.cur_displaylistitem == 0 && self.sliced {
+                        self.render_tile_in_slices(tree, current_tile);
+                        self.cur_displaylistitem = self.displaylist.len();
                     }
                     while self.cur_displaylistitem < self.displaylist.len() {
                         let item = self.displaylist[self.cur_displaylistitem];
@@ -5703,7 +6021,7 @@ impl RenderState {
         if !ids.is_empty() {
             self.preserve_target_during_render = true;
             // A changed shape may show in any kept slice.
-            self.slices.clear();
+            self.clear_slices();
         }
 
         for shape_id in ids.iter() {
@@ -5898,7 +6216,6 @@ impl RenderState {
 
     pub fn prepare_context_loss_cleanup(&mut self) {
         // Drop cached GPU-backed snapshots before dropping the render state.
-        self.backbuffer_crop_cache.clear();
         self.clear_slices();
         self.surfaces.invalidate_tile_cache();
         // Mark context as abandoned so resource destructors avoid issuing
@@ -5916,7 +6233,8 @@ mod tests {
     use super::DisplayListItem as Item;
     use super::*;
     use crate::shapes::{
-        Bool, Frame, Group, Rect as RectType, ShadowStyle, StructureEntry, StructureEntryType,
+        Bool, Fill, Frame, Group, Rect as RectType, ShadowStyle, SolidColor, StructureEntry,
+        StructureEntryType,
     };
     use crate::state::ShapesPool;
 
@@ -6993,44 +7311,456 @@ mod tests {
         );
     }
 
-    /// The slice above the cut is kept as an image and laid over the rest. A
-    /// layer that blends with its backdrop would have blended with nothing.
+    /// A background blur reads what lies under it, and so does a layer that
+    /// blends with its backdrop, unless another layer holds it.
     #[test]
-    fn only_a_blending_layer_outside_other_layers_reads_the_backdrop() {
+    fn backdrop_readers_are_blurs_and_blending_layers_outside_other_layers() {
         let layer = |blend| Item::SaveLayer {
             alpha: 1.0,
             blend,
             filter: LayerFilter::None,
         };
-        let id = Uuid::new_v4();
-        let shape = Item::Shape { id };
+        let [a, b, c, d] = [(); 4].map(|_| Uuid::new_v4());
         let normal = layer(skia::BlendMode::SrcOver);
         let multiply = layer(skia::BlendMode::Multiply);
-
-        assert!(!reads_backdrop(&[shape, normal, shape, Item::Restore]));
-        assert!(reads_backdrop(&[shape, multiply, shape, Item::Restore]));
-        // Inside another layer it blends with that layer alone.
-        assert!(!reads_backdrop(&[
+        let header = |id, len| Item::Cull {
+            id,
+            len,
+            mask: false,
+        };
+        let list = [
+            header(a, 3),
+            multiply,
+            Item::Shape { id: a },
+            Item::Restore,
+            // Inside another layer it blends with that layer alone.
+            header(b, 5),
             normal,
             multiply,
-            shape,
+            Item::Shape { id: b },
             Item::Restore,
-            Item::Restore
-        ]));
-        // A clip is not a layer.
-        assert!(reads_backdrop(&[
-            Item::SaveClip(id),
+            Item::Restore,
+            header(c, 2),
+            Item::BackgroundBlur { id: c },
+            Item::Shape { id: c },
+            // A clip is not a layer.
+            header(d, 4),
+            Item::SaveClip(d),
             multiply,
             Item::Restore,
-            Item::Restore
-        ]));
-        // Restores for clips opened before the slice change nothing.
-        assert!(reads_backdrop(&[
             Item::Restore,
-            Item::Restore,
-            multiply,
-            Item::Restore
+        ];
+
+        assert_eq!(backdrop_readers(&list), vec![(1, a), (11, c), (15, d)]);
+    }
+
+    /// Moves `ids` by `delta`, as a drag does.
+    fn translate(pool: &mut ShapesPool, ids: &[Uuid], delta: (f32, f32)) {
+        pool.set_modifiers(
+            ids.iter()
+                .map(|id| (*id, Matrix::translate(delta)))
+                .collect(),
+        );
+    }
+
+    fn group_type() -> Type {
+        Type::Group(Group { masked: false })
+    }
+
+    fn background_blur() -> Option<Blur> {
+        Some(Blur::new(BlurType::BackgroundBlur, false, 10.0))
+    }
+
+    fn slices_of(pool: &ShapesPool, list: &[Item]) -> Vec<Slice> {
+        partition_slices(pool, list, pool.modifier_ids(), false).expect("slices")
+    }
+
+    #[test]
+    fn a_dragged_shape_moves_between_two_static_slices() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        pool.get_mut(&board).expect("board").set_clip(true);
+        add_shape(&mut pool, Some(board), rect_type());
+        let moved = add_shape(&mut pool, Some(board), rect_type());
+        add_shape(&mut pool, Some(board), rect_type());
+        translate(&mut pool, &[moved], (30.0, 0.0));
+        let list = build(&pool, &[board]);
+        let range = range_of(&list, moved);
+
+        assert_eq!(
+            slices_of(&pool, &list),
+            vec![
+                Slice {
+                    range: 0..range.start,
+                    ancestors: vec![],
+                    kind: SliceKind::Static,
+                },
+                Slice {
+                    range: range.clone(),
+                    ancestors: vec![0],
+                    kind: SliceKind::Moving {
+                        root: moved,
+                        fixed: 1,
+                    },
+                },
+                Slice {
+                    range: range.end..list.len(),
+                    ancestors: vec![0],
+                    kind: SliceKind::Static,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shape_that_does_more_than_move_is_drawn_live() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let resized = add_shape(&mut pool, Some(board), rect_type());
+        add_shape(&mut pool, Some(board), rect_type());
+        pool.set_modifiers(HashMap::from([(resized, Matrix::scale((2.0, 1.0)))]));
+        let list = build(&pool, &[board]);
+
+        let kinds: Vec<_> = slices_of(&pool, &list)
+            .into_iter()
+            .map(|slice| (slice.range, slice.kind))
+            .collect();
+
+        assert!(kinds.contains(&(range_of(&list, resized), SliceKind::Live)));
+    }
+
+    /// 1:[A, B, 2:[C, D, E]] with a background blur on C, dragging 2: C reads
+    /// what lies under it, which moves under it, so it is drawn on every
+    /// frame. D and E only move, so they are kept and laid down over C, and
+    /// so are 2's own items under C.
+    #[test]
+    fn a_blur_inside_a_dragged_group_is_drawn_live_and_the_rest_kept() {
+        let mut pool = ShapesPool::new();
+        let outer = add_shape(&mut pool, None, group_type());
+        for _ in 0..2 {
+            add_shape(&mut pool, Some(outer), rect_type());
+        }
+        let dragged = add_shape(&mut pool, Some(outer), group_type());
+        let blurred = add_shape(&mut pool, Some(dragged), rect_type());
+        let next = add_shape(&mut pool, Some(dragged), rect_type());
+        add_shape(&mut pool, Some(dragged), rect_type());
+        pool.get_mut(&blurred)
+            .expect("blurred")
+            .set_background_blur(background_blur());
+        translate(&mut pool, &[dragged], (0.0, 40.0));
+        let list = build(&pool, &[outer]);
+        let dragged_range = range_of(&list, dragged);
+        let blurred_range = range_of(&list, blurred);
+
+        let slices = slices_of(&pool, &list);
+
+        assert_eq!(
+            slices,
+            vec![
+                Slice {
+                    range: 0..dragged_range.start,
+                    ancestors: vec![],
+                    kind: SliceKind::Static,
+                },
+                Slice {
+                    range: dragged_range.start..blurred_range.start,
+                    ancestors: vec![0],
+                    kind: SliceKind::Moving {
+                        root: dragged,
+                        fixed: 1,
+                    },
+                },
+                Slice {
+                    range: blurred_range.clone(),
+                    ancestors: vec![0, dragged_range.start],
+                    kind: SliceKind::Live,
+                },
+                Slice {
+                    range: range_of(&list, next).start..dragged_range.end,
+                    ancestors: vec![0, dragged_range.start],
+                    kind: SliceKind::Moving {
+                        root: dragged,
+                        fixed: 1,
+                    },
+                },
+            ]
+        );
+    }
+
+    /// A blur under a dragged shape reads only what stays put, so it is kept.
+    /// One over it reads the moving shape, so it is drawn on every frame.
+    #[test]
+    fn only_a_blur_over_a_dragged_shape_is_drawn_live() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let under = add_shape(&mut pool, Some(board), rect_type());
+        let moved = add_shape(&mut pool, Some(board), rect_type());
+        let over = add_shape(&mut pool, Some(board), rect_type());
+        for id in [under, over] {
+            pool.get_mut(&id)
+                .expect("blurred")
+                .set_background_blur(background_blur());
+        }
+        translate(&mut pool, &[moved], (5.0, 5.0));
+        let list = build(&pool, &[board]);
+
+        let kinds: Vec<_> = slices_of(&pool, &list)
+            .into_iter()
+            .map(|slice| (slice.range, slice.kind))
+            .collect();
+
+        assert_eq!(
+            kinds,
+            vec![
+                (0..range_of(&list, moved).start, SliceKind::Static),
+                (
+                    range_of(&list, moved),
+                    SliceKind::Moving {
+                        root: moved,
+                        fixed: 1
+                    }
+                ),
+                (range_of(&list, over), SliceKind::Live),
+            ]
+        );
+        assert!(range_of(&list, under).end <= range_of(&list, moved).start);
+    }
+
+    /// Each slice costs an image on every tile, so many blurs over a dragged
+    /// shape share a few live slices, which also draw what lies between them.
+    #[test]
+    fn many_blurs_over_a_dragged_shape_share_a_few_live_slices() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let moved = add_shape(&mut pool, Some(board), rect_type());
+        let mut blurred = Vec::new();
+        for index in 0..(MAX_LIVE_RUNS * 2) {
+            let id = add_shape(&mut pool, Some(board), rect_type());
+            if index % 2 == 0 {
+                add_shape(&mut pool, Some(board), rect_type());
+            }
+            pool.get_mut(&id)
+                .expect("blurred")
+                .set_background_blur(background_blur());
+            blurred.push(id);
+        }
+        translate(&mut pool, &[moved], (5.0, 5.0));
+        let list = build(&pool, &[board]);
+
+        let live: Vec<_> = slices_of(&pool, &list)
+            .into_iter()
+            .filter(|slice| slice.kind == SliceKind::Live)
+            .map(|slice| slice.range)
+            .collect();
+
+        assert!(!live.is_empty() && live.len() <= MAX_LIVE_RUNS);
+        for id in blurred {
+            let range = range_of(&list, id);
+            assert!(live
+                .iter()
+                .any(|live| live.start <= range.start && range.end <= live.end));
+        }
+    }
+
+    /// A shape that blends with what lies under it reads it, as a blur does.
+    #[test]
+    fn a_blending_shape_over_a_dragged_shape_is_drawn_live() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let moved = add_shape(&mut pool, Some(board), rect_type());
+        let over = add_shape(&mut pool, Some(board), rect_type());
+        pool.get_mut(&over)
+            .expect("over")
+            .set_blend_mode(crate::shapes::BlendMode(skia::BlendMode::Multiply));
+        translate(&mut pool, &[moved], (5.0, 5.0));
+        let list = build(&pool, &[board]);
+
+        let kinds: Vec<_> = slices_of(&pool, &list)
+            .into_iter()
+            .map(|slice| (slice.range, slice.kind))
+            .collect();
+
+        assert!(kinds.contains(&(range_of(&list, over), SliceKind::Live)));
+    }
+
+    /// Past `MAX_MOVED_SLICES` shapes with nothing in common but the page,
+    /// one live slice runs from the first to the last of them.
+    #[test]
+    fn too_many_shapes_dragged_from_different_boards_are_drawn_live_together() {
+        let mut pool = ShapesPool::new();
+        let mut boards = Vec::new();
+        let mut moved = Vec::new();
+        for _ in 0..=MAX_MOVED_SLICES {
+            let board = add_shape(&mut pool, None, frame_type());
+            add_shape(&mut pool, Some(board), rect_type());
+            moved.push(add_shape(&mut pool, Some(board), rect_type()));
+            boards.push(board);
+        }
+        translate(&mut pool, &moved, (3.0, 0.0));
+        let list = build(&pool, &boards);
+        let first = range_of(&list, moved[0]);
+        let last = range_of(&list, moved[MAX_MOVED_SLICES]);
+
+        let kinds: Vec<_> = slices_of(&pool, &list)
+            .into_iter()
+            .map(|slice| (slice.range, slice.kind))
+            .collect();
+
+        assert!(kinds.contains(&(first.start..last.end, SliceKind::Live)));
+        assert_eq!(kinds[0], (0..first.start, SliceKind::Static));
+    }
+
+    #[test]
+    fn live_runs_are_joined_nearest_first_but_never_across_a_moved_shape() {
+        let gap = 2..4;
+        let moved = std::slice::from_ref(&gap);
+        assert_eq!(
+            join_nearest(vec![0..2, 4..6, 20..22], 2, &[]),
+            vec![0..6, 20..22]
+        );
+        assert_eq!(
+            join_nearest(vec![0..2, 4..6, 20..22], 2, moved),
+            vec![0..2, 4..22]
+        );
+        // Nothing left to join: more runs than asked for stay apart.
+        assert_eq!(join_nearest(vec![0..2, 4..6], 1, moved), vec![0..2, 4..6]);
+    }
+
+    #[test]
+    fn the_ancestors_of_an_item_are_the_headers_around_it_outermost_first() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let group = add_shape(&mut pool, Some(board), group_type());
+        let leaf = add_shape(&mut pool, Some(group), rect_type());
+        let after = add_shape(&mut pool, Some(board), rect_type());
+        let list = build(&pool, &[board]);
+        let leaf_range = range_of(&list, leaf);
+
+        assert_eq!(
+            ancestors_at(&list, leaf_range.start),
+            vec![0, range_of(&list, group).start]
+        );
+        assert_eq!(ancestors_at(&list, leaf_range.start + 1), {
+            let mut with_leaf = ancestors_at(&list, leaf_range.start);
+            with_leaf.push(leaf_range.start);
+            with_leaf
+        });
+        assert_eq!(ancestors_at(&list, range_of(&list, after).start), vec![0]);
+        assert_eq!(ancestors_at(&list, 0), Vec::<usize>::new());
+    }
+
+    /// Shapes dragged together from different boards share no ancestor but
+    /// the page: each gets its own moving slice.
+    #[test]
+    fn shapes_dragged_from_different_boards_move_in_slices_of_their_own() {
+        let mut pool = ShapesPool::new();
+        let first_board = add_shape(&mut pool, None, frame_type());
+        let second_board = add_shape(&mut pool, None, frame_type());
+        let first = add_shape(&mut pool, Some(first_board), rect_type());
+        let second = add_shape(&mut pool, Some(second_board), rect_type());
+        translate(&mut pool, &[first, second], (12.0, 0.0));
+        let list = build(&pool, &[first_board, second_board]);
+
+        let moving: Vec<_> = slices_of(&pool, &list)
+            .into_iter()
+            .filter(|slice| matches!(slice.kind, SliceKind::Moving { .. }))
+            .map(|slice| slice.range)
+            .collect();
+
+        assert_eq!(
+            moving,
+            vec![range_of(&list, first), range_of(&list, second)]
+        );
+    }
+
+    /// A shape inside a dragged board that moves some other way, as a layout
+    /// child does: the board does not move as one piece.
+    #[test]
+    fn a_dragged_board_with_a_child_moving_another_way_is_drawn_live() {
+        let mut pool = ShapesPool::new();
+        let board = add_shape(&mut pool, None, frame_type());
+        let child = add_shape(&mut pool, Some(board), rect_type());
+        pool.set_modifiers(HashMap::from([
+            (board, Matrix::translate((10.0, 0.0))),
+            (child, Matrix::translate((20.0, 0.0))),
         ]));
+        let list = build(&pool, &[board]);
+
+        let kinds: Vec<_> = slices_of(&pool, &list)
+            .into_iter()
+            .map(|slice| (slice.range, slice.kind))
+            .collect();
+
+        assert_eq!(kinds, vec![(range_of(&list, board), SliceKind::Live)]);
+    }
+
+    /// A drop preview moves the dragged shape into another board. What it
+    /// draws is the same, so its kept images stay; the slices around it change.
+    #[test]
+    fn a_drop_preview_keeps_the_key_of_the_dragged_slice() {
+        let mut pool = ShapesPool::new();
+        let from = add_shape(&mut pool, None, frame_type());
+        let to = add_shape(&mut pool, None, frame_type());
+        let moved = add_shape(&mut pool, Some(from), rect_type());
+        pool.get_mut(&moved)
+            .expect("moved")
+            .add_fill(Fill::Solid(SolidColor(skia::Color::RED)));
+        translate(&mut pool, &[moved], (40.0, 0.0));
+        let roots = [from, to];
+        let keys = |pool: &ShapesPool| {
+            let list = build(pool, &roots);
+            slices_of(pool, &list)
+                .iter()
+                .map(|slice| (slice.kind, slice_key(pool, &list, slice, 1.0f32.to_bits())))
+                .collect::<Vec<_>>()
+        };
+        let moving_key = |keys: &[(SliceKind, u64)]| {
+            keys.iter()
+                .find(|(kind, _)| matches!(kind, SliceKind::Moving { .. }))
+                .map(|(_, key)| *key)
+        };
+        let before = keys(&pool);
+
+        let entry = |entry_type, parent| StructureEntry::new(entry_type, 0, parent, moved, 0.0);
+        pool.set_structure(HashMap::from([
+            (from, vec![entry(StructureEntryType::RemoveChild, from)]),
+            (to, vec![entry(StructureEntryType::AddChild, to)]),
+        ]));
+        let during = keys(&pool);
+
+        assert!(moving_key(&before).is_some());
+        assert_eq!(moving_key(&before), moving_key(&during));
+        assert_ne!(before, during);
+    }
+
+    /// A shape without fills draws with those of the container it is in, so
+    /// a drop preview into another container changes what it draws.
+    #[test]
+    fn a_dragged_shape_without_fills_is_keyed_by_its_container() {
+        let mut pool = ShapesPool::new();
+        let from = add_shape(&mut pool, None, frame_type());
+        let to = add_shape(&mut pool, None, frame_type());
+        let moved = add_shape(&mut pool, Some(from), rect_type());
+        translate(&mut pool, &[moved], (40.0, 0.0));
+        let roots = [from, to];
+        let key = |pool: &ShapesPool| {
+            let list = build(pool, &roots);
+            let slices = slices_of(pool, &list);
+            let slice = slices
+                .iter()
+                .find(|slice| matches!(slice.kind, SliceKind::Moving { .. }))
+                .expect("a moving slice");
+            slice_key(pool, &list, slice, 1.0f32.to_bits())
+        };
+        let before = key(&pool);
+
+        let entry = |entry_type, parent| StructureEntry::new(entry_type, 0, parent, moved, 0.0);
+        pool.set_structure(HashMap::from([
+            (from, vec![entry(StructureEntryType::RemoveChild, from)]),
+            (to, vec![entry(StructureEntryType::AddChild, to)]),
+        ]));
+
+        assert_ne!(before, key(&pool));
     }
 
     #[test]

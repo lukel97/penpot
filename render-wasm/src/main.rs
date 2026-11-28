@@ -370,7 +370,7 @@ pub extern "C" fn set_modifiers_end() -> Result<()> {
     performance::begin_measure!("set_modifiers_end");
     let render_state = get_render_state();
     render_state.moving_extrects.clear();
-    // The slices were drawn in fast mode: the final render needs none of them.
+    // The final render draws whole tiles: it needs none of the slices.
     render_state.clear_slices();
     render_state.options.set_interactive_transform(false);
     performance::end_measure!("set_modifiers_end");
