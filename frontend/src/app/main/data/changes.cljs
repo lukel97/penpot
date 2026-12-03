@@ -139,7 +139,9 @@
                 (binding [cts/*shape-changes* shape-changes]
                   (update-in state [:files file-id :data] apply-changes))]
 
-            (let [objects (dm/get-in state [:files file-id :data :pages-index (:current-page-id state) :objects])]
+            ;; Absolute shapes: in board-relative files this is a view
+            ;; over the stored objects.
+            (let [objects (dsh/lookup-page-objects state file-id (:current-page-id state))]
               (wasm.shape/process-shape-changes! objects (es6-iterator-seq (.entries shape-changes))))
 
             state)

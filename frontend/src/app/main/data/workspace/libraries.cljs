@@ -862,7 +862,7 @@
     ptk/WatchEvent
     (watch [it state _]
       (log/info :msg "RESET-COMPONENT of shape" :id (str id))
-      (let [libraries  (:files state)
+      (let [libraries  (dsh/lookup-libraries state)
             page-id    (:current-page-id state)
 
             file       (dsh/lookup-file state)
@@ -1553,7 +1553,7 @@
             permissions  (:permissions state)
 
             libraries-need-sync
-            (->> (vals (get state :files))
+            (->> (vals (dsh/lookup-libraries state))
                  (filter #(= (:library-of %) file-id))
                  (filter #(seq (assets-need-sync % file-data ignore-until))))]
 

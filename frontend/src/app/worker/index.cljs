@@ -8,7 +8,9 @@
   "Page index management within the worker."
   (:require
    [app.common.data.macros :as dm]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.changes :as ch]
+   [app.common.files.helpers :as cfh]
    [app.common.geom.rect :as grc]
    [app.common.logging :as log]
    [app.common.time :as ct]
@@ -59,14 +61,40 @@
   (and (not (identical? old-object new-object))
        (not= old-object new-object)))
 
+(defn- absolute-page
+  "The page as the indexes read it. Pages of board-relative files are
+  kept as stored, so the replay of changes works on them."
+  [page]
+  (if (cbr/relative-data? @state)
+    (update page :objects cbr/absolute-objects)
+    page))
+
+(defn- with-board-contents
+  "Adds to `ids` the shapes inside the boards whose geometry changed. In
+  board-relative pages those shapes move with their board without
+  changing themselves."
+  [old-objects new-objects ids]
+  (into ids
+        (comp (filter (fn [id]
+                        (and (cfh/frame-shape? new-objects id)
+                             (contains? old-objects id)
+                             (not= (dm/get-in old-objects [id :selrect])
+                                   (dm/get-in new-objects [id :selrect])))))
+              (mapcat #(cfh/get-children-ids new-objects %)))
+        ids))
+
 (defmethod impl/handler :index/initialize
-  [{:keys [page] :as message}]
+  [{:keys [page relative] :as message}]
   (let [tpoint (ct/tpoint-ms)
         page   (trim/trim-page page)]
     (try
+      ;; The worker indexes one file at a time; `process-changes` reads
+      ;; this marker to rebase moved shapes.
+      (swap! state assoc-in [:options :relative-geometry] (true? relative))
       (swap! state update :pages-index assoc (:id page) page)
-      (swap! state update ::selection selection/add-page page)
-      (swap! state update ::snap snap/add-page page)
+      (let [page (absolute-page page)]
+        (swap! state update ::selection selection/add-page page)
+        (swap! state update ::snap snap/add-page page))
 
       (finally
         (let [elapsed (tpoint)]
@@ -105,13 +133,18 @@
                   ids         (into #{}
                                     (filter #(changed-object? (get old-objects %) (get new-objects %)))
                                     ids)
-                  guides?     (not (identical? (:guides old-page) (:guides new-page)))]
+                  ids         (cond->> ids
+                                (cbr/relative-data? @state)
+                                (with-board-contents old-objects new-objects))
+                  guides?     (not (identical? (:guides old-page) (:guides new-page)))
+                  old-index-page (absolute-page old-page)
+                  new-index-page (absolute-page new-page)]
               (swap! state #(cond-> (assoc-in % [:pages-index page-id] new-page)
                               (or (seq ids) guides?)
-                              (update ::snap snap/update-page old-page new-page ids)
+                              (update ::snap snap/update-page old-index-page new-index-page ids)
 
                               (seq ids)
-                              (update ::selection selection/update-page old-page new-page ids))))))
+                              (update ::selection selection/update-page old-index-page new-index-page ids))))))
 
         ;; A later `:index/initialize` sends the whole page again
         (log/dbg :hint "page not indexed, skipping update" :id page-id ::log/sync? true))

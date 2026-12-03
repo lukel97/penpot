@@ -834,6 +834,10 @@
   [selrect]
   (props/set-shape-selrect selrect))
 
+(defn set-board-selrect
+  [selrect]
+  (props/set-board-selrect selrect))
+
 (defn set-shape-transform
   [transform]
   (props/set-shape-transform transform))

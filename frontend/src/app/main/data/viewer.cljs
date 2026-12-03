@@ -9,6 +9,7 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.features :as cfeat]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.changes :as cpc]
    [app.common.files.helpers :as cfh]
    [app.common.geom.point :as gpt]
@@ -183,6 +184,20 @@
 (declare go-to-frame-by-index)
 (declare go-to-frame-auto)
 
+(defn- get-viewer-pages
+  "The pages of file `data` by id, with their frames. Board-relative
+  files read as absolute."
+  [data]
+  (let [data (cbr/absolute-data data)]
+    (->> (get data :pages)
+         (map (fn [page-id]
+                (let [page    (dm/get-in data [:pages-index page-id])
+                      objects (get page :objects)]
+                  [page-id (assoc page
+                                  :frames (ctt/get-viewer-frames objects)
+                                  :all-frames (ctt/get-viewer-frames objects {:all-frames? true}))])))
+         (into {}))))
+
 ;; Applies to the viewer the changes passed as parameters
 ;; will not save the data but just modify the data localy
 (defn- apply-changes-viewer
@@ -192,22 +207,14 @@
     (update [_ state]
       (let [file (-> (dm/get-in state [:viewer :file])
                      (update :data cpc/process-changes changes false))
-
-            pages
-            (->> (dm/get-in file [:data :pages])
-                 (map (fn [page-id]
-                        (let [data (get-in file [:data :pages-index page-id])]
-                          [page-id (assoc data
-                                          :frames (ctt/get-viewer-frames (:objects data))
-                                          :all-frames (ctt/get-viewer-frames (:objects data) {:all-frames? true}))])))
-                 (into {}))]
+            pages (get-viewer-pages (:data file))]
 
         (-> state
             (assoc-in [:viewer :file] file)
             (assoc-in [:viewer :pages] pages))))))
 
 (defn- generate-update-position-data-changes
-  [shapes page-id]
+  [objects shapes page-id]
   (reduce
    (fn [result shape]
      (conj result
@@ -217,7 +224,8 @@
             :operations
             [{:type :set
               :attr :position-data
-              :val (wasm.api/calculate-position-data shape)
+              :val (->> (wasm.api/calculate-position-data shape)
+                        (cbr/to-stored-attr objects shape :position-data))
               :ignore-touched true
               :ignore-geometry true}]}))
    []
@@ -260,7 +268,7 @@
                  (rx/mapcat (constantly set-objects-stream))
                  (rx/mapcat
                   (fn []
-                    (let [changes (generate-update-position-data-changes shapes page-id)
+                    (let [changes (generate-update-position-data-changes objects shapes page-id)
                           _ (wasm.api/clear-canvas)]
                       (if (d/not-empty? changes)
                         (rx/of (apply-changes-viewer changes))
@@ -272,13 +280,7 @@
 
 (defn bundle-fetched
   [{:keys [project file team share-links libraries users permissions thumbnails] :as bundle}]
-  (let [pages (->> (dm/get-in file [:data :pages])
-                   (map (fn [page-id]
-                          (let [data (get-in file [:data :pages-index page-id])]
-                            [page-id (assoc data
-                                            :frames (ctt/get-viewer-frames (:objects data))
-                                            :all-frames (ctt/get-viewer-frames (:objects data) {:all-frames? true}))])))
-                   (into {}))]
+  (let [pages (get-viewer-pages (:data file))]
 
     (ptk/reify ::bundle-fetched
       ptk/UpdateEvent

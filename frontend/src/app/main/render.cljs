@@ -16,6 +16,7 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.exceptions :as ex]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.helpers :as cfh]
    [app.common.geom.point :as gpt]
    [app.common.geom.rect :as grc]
@@ -625,7 +626,8 @@
 (mf/defc components-svg
   {::mf/wrap-props false}
   [{:keys [data children embed include-metadata deleted?]}]
-  (let [components (if (not deleted?)
+  (let [data       (cbr/absolute-data data)
+        components (if (not deleted?)
                      (ctkl/components-seq data)
                      (ctkl/deleted-components-seq data))]
     [:& (mf/provider embed/context) {:value embed}
@@ -694,13 +696,15 @@
 
 (defn render-components
   [data deleted?]
-  (let [;; Join all components objects into a single map
+  (let [data        (cbr/absolute-data data)
+        ;; Join all components objects into a single map
         components  (if (not deleted?)
                       (ctkl/components-seq data)
                       (ctkl/deleted-components-seq data))
         objects (->> components
                      (map (partial ctf/load-component-objects data))
-                     (map :objects)
+                     ;; Deleted components keep views: copy them to plain maps
+                     (map #(into {} (:objects %)))
                      (reduce conj))]
     (rx/concat
      (->> (rx/merge

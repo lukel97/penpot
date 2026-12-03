@@ -8,6 +8,7 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.helpers :as cfh]
    [app.common.render-wasm.api.select :as wselect]
    [app.common.render-wasm.svg-derived :as svg-derived]
@@ -345,13 +346,53 @@
              (rx/reduce conj [])))
       (rx/empty))))
 
+(defn- board-moves
+  "Boards in `shape-changes` whose selrect changed, outer boards first.
+  Only for board-relative files, where `objects` is an absolute view:
+  there a board move does not change the shapes inside it."
+  [objects shape-changes]
+  (when (cbr/absolute-objects? objects)
+    (->> shape-changes
+         (keep (fn [[shape-id props]]
+                 (when (contains? props :selrect)
+                   (let [shape (get objects shape-id)]
+                     (when (cfh/frame-shape? shape)
+                       shape)))))
+         (sort-by #(count (cfh/get-parent-ids objects (:id %))))
+         (not-empty))))
+
+(defn- send-board-moves
+  "Moves each board in WASM with its contents. Outer boards go first, so
+  a nested board that also moved ends at its own position."
+  [boards]
+  (doseq [board boards]
+    (wselect/use-shape (:id board))
+    (api/set-board-selrect (:selrect board))))
+
 (defn process-shape-changes!
   [objects shape-changes]
   (when (api/initialized?)
     (let [shape-changes
           (->> shape-changes
                ;; We don't need to update the model for shapes not in the current page
-               (filter (fn [[shape-id _]] (shape-in-current-page? shape-id))))]
+               (filter (fn [[shape-id _]] (shape-in-current-page? shape-id))))
+
+          boards (board-moves objects shape-changes)
+          board-ids (into #{} (map :id) boards)
+
+          shape-changes
+          (if (seq board-ids)
+            (map (fn [[shape-id props :as entry]]
+                   (if (contains? board-ids shape-id)
+                     [shape-id (disj props :selrect)]
+                     entry))
+                 shape-changes)
+            shape-changes)]
+
+      ;; Children that changed as well get their own geometry below,
+      ;; which overrides the board move.
+      (send-board-moves boards)
+
       (when (d/not-empty? shape-changes)
         (->> (rx/from shape-changes)
              (rx/mapcat (fn [[shape-id props]] (process-shape! (get objects shape-id) props)))

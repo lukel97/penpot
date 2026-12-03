@@ -6,12 +6,14 @@
 
 (ns frontend-tests.logic.copying-and-duplicating-test
   (:require
+   [app.common.files.board-relative :as cbr]
    [app.common.test-helpers.components :as cthc]
    [app.common.test-helpers.compositions :as ctho]
    [app.common.test-helpers.files :as cthf]
    [app.common.test-helpers.ids-map :as cthi]
    [app.common.test-helpers.shapes :as cths]
    [app.common.types.component :as ctk]
+   [app.common.types.file :as ctf]
    [app.common.types.shape.layout :as ctl]
    [app.common.uuid :as uuid]
    [app.main.data.workspace :as dw]
@@ -851,3 +853,28 @@
 
 (t/deftest paste-tracks-works-in-variant-main-grid
   (check-works (grid-variant-file) (paste-events :grid-main) :grid-main))
+
+(t/deftest duplicate-page-keeps-board-relative-geometry
+  ;; A rect at (150, 160) inside a board at (100, 100), in a file that
+  ;; stores geometry relative to boards
+  (t/async done
+    (mock/with-mocks {uuid/next cthi/next-uuid}
+      (fn [done']
+        (let [file    (-> (cthf/sample-file :file1 :page-label :page-1)
+                          (ctho/add-frame :board-1 :x 100 :y 100 :width 500 :height 500)
+                          (ctho/add-rect :rect-1 :parent-label :board-1 :x 150 :y 160 :width 10 :height 10)
+                          (ctf/update-file-data cbr/relativize-data))
+              page-id (cthf/current-page-id file)
+              store   (ths/setup-store file)
+              events  [(dwp/duplicate-page page-id)]]
+          (ths/run-store
+           store done' events
+           (fn [new-state]
+             (let [file'       (ths/get-file-from-state new-state)
+                   new-page-id (first (remove #(= page-id %) (get-in file' [:data :pages])))
+                   objects     (cbr/absolute-objects
+                                (get-in file' [:data :pages-index new-page-id :objects]))
+                   rect        (some #(when (= :rect (:type %)) %) (vals objects))]
+               (t/is (some? rect))
+               (t/is (= [150 160] [(:x rect) (:y rect)])))))))
+      done)))

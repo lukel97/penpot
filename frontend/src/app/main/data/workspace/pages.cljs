@@ -8,6 +8,7 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.changes-builder :as pcb]
    [app.common.files.helpers :as cfh]
    [app.common.geom.point :as gpt]
@@ -92,7 +93,10 @@
          (->> (rx/from uris)
               (rx/map #(http/fetch-data-uri % false))
               (rx/ignore))
-         (->> (mw/ask! {:cmd :index/initialize :page page})
+         ;; The worker replays changes, so it gets the stored page
+         (->> (mw/ask! {:cmd :index/initialize
+                        :page (cbr/stored-container page)
+                        :relative (cbr/absolute-objects? (:objects page))})
               (rx/ignore)))))))
 
 (defn initialize-page
@@ -348,6 +352,13 @@
                             (assoc :shapes (mapv #(get variants-ids-map % %) (:shapes shape)))))))
              {}
              objects)
+
+            ;; The objects above are absolute: store them relative to
+            ;; their boards, and give the builder a view of them
+            objects (cond-> objects
+                      (cbr/relative-data? fdata)
+                      (-> (cbr/relativize-objects)
+                          (cbr/absolute-objects)))
 
             page    (-> page
                         (assoc :name name)

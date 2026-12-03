@@ -10,6 +10,7 @@
    [app.common.data.macros :as dm]
    [app.common.exceptions :as ex]
    [app.common.features :as cfeat]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.changes-builder :as pcb]
    [app.common.files.helpers :as cfh]
    [app.common.files.variant :as cfv]
@@ -178,7 +179,7 @@
 
           (advance-copies-from-state [state selected data]
             (advance-copies (dsh/lookup-file state)
-                            (:files state)
+                            (dsh/lookup-libraries state)
                             ;; FIXME
                             (dsh/lookup-page state)
                             selected
@@ -201,8 +202,10 @@
             (let [objects  (dsh/lookup-page-objects state)
                   selected (->> (dsh/lookup-selected state)
                                 (cfh/clean-loops objects))
+                  ;; Copied shapes are absolute: any instance can paste them
                   features (-> (get state :features)
-                               (set/difference cfeat/frontend-only-features))
+                               (set/difference cfeat/frontend-only-features)
+                               (disj cbr/feature))
 
                   file-id  (:current-file-id state)
                   frame-id (cfh/common-parent-frame objects selected)
@@ -485,7 +488,8 @@
               (when-let [shape (get objects selected)]
                 (let [props (cts/extract-props shape)
                       features (-> (get state :features)
-                                   (set/difference cfeat/frontend-only-features))
+                                   (set/difference cfeat/frontend-only-features)
+                                   (disj cbr/feature))
                       version  (-> (dsh/lookup-file state)
                                    (get :version))
 

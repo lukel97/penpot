@@ -9,6 +9,7 @@
    [app.common.attrs :as attrs]
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.changes :as cpc]
    [app.common.files.changes-builder :as pcb]
    [app.common.files.helpers :as cfh]
@@ -225,6 +226,7 @@
      (watch [it state _]
        (let [file-id (or file-id (:current-file-id state))
              page-id (or page-id (:current-page-id state))
+             objects (dsh/lookup-page-objects state file-id page-id)
              changes
              (reduce-kv
               (fn [result _ shape]
@@ -237,12 +239,13 @@
                          :operations
                          [{:type :set
                            :attr :position-data
-                           :val (wasm.api/calculate-position-data shape)
+                           :val (->> (wasm.api/calculate-position-data shape)
+                                     (cbr/to-stored-attr objects shape :position-data))
                            :ignore-touched true
                            :ignore-geometry true}]})
                   result))
               []
-              (dsh/lookup-page-objects state file-id page-id))]
+              objects)]
          (if (d/not-empty? changes)
            (rx/of (dch/commit-changes
                    {:redo-changes changes :undo-changes []
@@ -264,10 +267,12 @@
          (mapcat :redo-changes)
          (filter #(contains? #{:mod-obj :add-obj} (:type %)))
          (filter #(cfh/text-shape? objects (:id %)))
-         (map #(vector
-                (:id %)
-                (when-not loading?
-                  (wasm.api/calculate-position-data (get objects (:id %)))))))))
+         (map (fn [{:keys [id]}]
+                (let [shape (get objects id)]
+                  [id
+                   (when-not loading?
+                     (->> (wasm.api/calculate-position-data shape)
+                          (cbr/to-stored-attr objects shape :position-data)))]))))))
 
 (defn- workspace-initialized
   [file-id]
@@ -302,7 +307,7 @@
   [state file-id]
   (let [file         (dsh/lookup-file state file-id)
         file-data    (:data file)
-        libraries    (refs/select-libraries (:files state) file-id)
+        libraries    (refs/select-libraries (dsh/lookup-libraries state) file-id)
         pages-index  (:pages-index file-data)
         {:keys [num-shapes max-shapes-per-page]} (compute-shape-stats pages-index)
         n-pages      (count (:pages file-data))

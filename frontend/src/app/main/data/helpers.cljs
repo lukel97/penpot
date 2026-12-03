@@ -8,6 +8,7 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.helpers :as cfh]
    [app.common.files.tokens :as cfo]
    [app.common.geom.matrix :as gmt]
@@ -21,22 +22,27 @@
   ([state profile-id]
    (dm/get-in state [:profiles profile-id])))
 
+;; Files with board-relative geometry (`fdata/relative-geometry`) are
+;; kept in the state as stored. The lookups below return them with
+;; absolute geometry (see `app.common.files.board-relative`); only the
+;; code that applies changes reads `[:files id :data]` directly.
+
 (defn lookup-libraries
   "Retrieve all libraries, including the local file."
   [state]
-  (:files state))
+  (cbr/absolute-files (:files state)))
 
 (defn lookup-file
   ([state]
    (lookup-file state (:current-file-id state)))
   ([state file-id]
-   (dm/get-in state [:files file-id])))
+   (cbr/absolute-file (dm/get-in state [:files file-id]))))
 
 (defn lookup-file-data
   ([state]
    (lookup-file-data state (:current-file-id state)))
   ([state file-id]
-   (dm/get-in state [:files file-id :data])))
+   (cbr/absolute-data (dm/get-in state [:files file-id :data]))))
 
 ;; TODOstatus perhaps this is not necessary, lookup-tokens-lib should be enough
 (defn lookup-tokens-source-data
@@ -57,7 +63,7 @@
 
 (defn get-page
   [fdata page-id]
-  (dm/get-in fdata [:pages-index page-id]))
+  (dm/get-in (cbr/absolute-data fdata) [:pages-index page-id]))
 
 (defn lookup-page
   ([state]
@@ -68,7 +74,7 @@
    (let [file-id (:current-file-id state)]
      (lookup-page state file-id page-id)))
   ([state file-id page-id]
-   (dm/get-in state [:files file-id :data :pages-index page-id])))
+   (dm/get-in (lookup-file-data state file-id) [:pages-index page-id])))
 
 (defn lookup-page-objects
   ([state]
