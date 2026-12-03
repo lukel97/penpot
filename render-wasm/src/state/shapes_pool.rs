@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::iter;
 
 use crate::performance;
@@ -188,6 +188,37 @@ impl ShapesPoolImpl {
     pub fn get_raw(&self, id: &Uuid) -> Option<&Shape> {
         let idx = *self.uuid_to_idx.get(id)?;
         Some(&self.shapes[idx])
+    }
+
+    /// Ids of every shape below `id`, hidden ones and mask or bool
+    /// children included.
+    pub fn descendant_ids(&self, id: &Uuid) -> Vec<Uuid> {
+        let mut result = Vec::new();
+        let mut seen = HashSet::<Uuid>::new();
+        let mut stack: Vec<Uuid> = self
+            .get_raw(id)
+            .map(|shape| shape.children_ids_iter(true).copied().collect())
+            .unwrap_or_default();
+        while let Some(child_id) = stack.pop() {
+            if child_id == *id || !seen.insert(child_id) {
+                continue;
+            }
+            if let Some(child) = self.get_raw(&child_id) {
+                result.push(child_id);
+                stack.extend(child.children_ids_iter(true).copied());
+            }
+        }
+        result
+    }
+
+    /// Moves the base geometry of `ids` by (`dx`, `dy`).
+    pub fn translate_shapes(&mut self, ids: &[Uuid], dx: f32, dy: f32) {
+        let transform = Matrix::translate((dx, dy));
+        for id in ids {
+            if let Some(shape) = self.get_mut(id) {
+                shape.apply_transform(&transform);
+            }
+        }
     }
 
     /// Get a shape by UUID. Returns the modified shape if modifiers/structure
@@ -664,5 +695,47 @@ mod tests {
         pool.set_modifiers(HashMap::from([(parent, skia::Matrix::scale((1.0, 2.4)))]));
 
         assert_eq!(pool.get_modifier(&child), None);
+    }
+
+    #[test]
+    fn descendant_ids_walks_the_whole_subtree() {
+        let mut pool = ShapesPool::new();
+        pool.initialize(4);
+        let [board, group, rect, other] = [1, 2, 3, 4].map(|i| Uuid::from_u64_pair(0, i));
+        pool.add_shape(board).add_child(group);
+        pool.add_shape(group).add_child(rect);
+        pool.add_shape(rect);
+        pool.add_shape(other);
+
+        let ids: HashSet<Uuid> = pool.descendant_ids(&board).into_iter().collect();
+        assert_eq!(ids, HashSet::from([group, rect]));
+        assert!(pool.descendant_ids(&other).is_empty());
+    }
+
+    #[test]
+    fn descendant_ids_stops_on_a_cycle() {
+        let mut pool = ShapesPool::new();
+        pool.initialize(2);
+        let [a, b] = [1, 2].map(|i| Uuid::from_u64_pair(0, i));
+        pool.add_shape(a).add_child(b);
+        pool.add_shape(b).add_child(a);
+
+        assert_eq!(pool.descendant_ids(&a), vec![b]);
+    }
+
+    #[test]
+    fn translate_shapes_moves_the_base_selrect() {
+        let mut pool = ShapesPool::new();
+        pool.initialize(1);
+        let id = Uuid::from_u64_pair(0, 1);
+        pool.add_shape(id).set_selrect(10.0, 20.0, 30.0, 40.0);
+
+        pool.translate_shapes(&[id], 5.0, -10.0);
+
+        let selrect = pool.get_raw(&id).expect("shape").selrect;
+        assert_eq!(
+            (selrect.left, selrect.top, selrect.right, selrect.bottom),
+            (15.0, 10.0, 35.0, 30.0)
+        );
     }
 }

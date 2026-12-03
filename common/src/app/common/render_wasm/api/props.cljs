@@ -36,6 +36,17 @@
           (dm/get-prop selrect :x2)
           (dm/get-prop selrect :y2)))
 
+(defn set-board-selrect
+  "Sets the selection rectangle of the selected board and moves every
+  shape below it by the change in the board's origin. Board-relative
+  files use it: there a board move leaves its children unchanged."
+  [selrect]
+  (h/call wasm/internal-module "_set_board_selrect"
+          (dm/get-prop selrect :x1)
+          (dm/get-prop selrect :y1)
+          (dm/get-prop selrect :x2)
+          (dm/get-prop selrect :y2)))
+
 (defn set-shape-transform
   "Sets the affine transform of the selected shape."
   [transform]

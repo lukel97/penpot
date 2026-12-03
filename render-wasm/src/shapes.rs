@@ -831,6 +831,8 @@ impl Shape {
 
     pub fn set_svg_raw_content(&mut self, content: String) {
         self.shape_type = Type::SVGRaw(SVGRaw::from_content(content));
+        // New markup carries its own coordinates.
+        self.svg_transform = None;
     }
 
     pub fn set_blend_mode(&mut self, mode: BlendMode) {
@@ -1751,7 +1753,12 @@ impl Shape {
         } else if let Type::Text(text) = &mut self.shape_type {
             text.transform(transform);
         } else if let Type::SVGRaw(_) = &mut self.shape_type {
-            self.svg_transform = Some(*transform);
+            // Compose: a moved board shifts its SVG children's base shapes,
+            // and a modifier then applies on top of that move.
+            self.svg_transform = Some(match self.svg_transform {
+                Some(current) => Matrix::concat(transform, &current),
+                None => *transform,
+            });
         }
     }
 
@@ -3005,5 +3012,18 @@ mod tests {
 
         let frame = pool.get(&frame_id).expect("frame");
         assert!(frame.uses_direct_container_drop_shadow(&pool));
+    }
+
+    #[test]
+    fn apply_transform_composes_the_svg_raw_transform() {
+        let mut shape = any_shape();
+        shape.set_shape_type(Type::SVGRaw(SVGRaw::from_content(String::new())));
+
+        shape.apply_transform(&Matrix::translate((10.0, 0.0)));
+        shape.apply_transform(&Matrix::translate((0.0, 5.0)));
+        assert_eq!(shape.svg_transform, Some(Matrix::translate((10.0, 5.0))));
+
+        shape.set_svg_raw_content(String::new());
+        assert_eq!(shape.svg_transform, None);
     }
 }

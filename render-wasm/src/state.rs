@@ -420,6 +420,35 @@ impl State {
         }
     }
 
+    /// Sets the selrect of the board `id` and moves every shape below it by
+    /// the change in the board's origin.
+    ///
+    /// Board-relative files store children relative to their board, so a
+    /// board move changes only the board: its children's new positions are
+    /// never sent one by one. A child that also changes gets its own
+    /// geometry afterwards, which overrides this move.
+    pub fn set_board_selrect(&mut self, id: Uuid, left: f32, top: f32, right: f32, bottom: f32) {
+        let Some(board) = self.shapes.get_raw(&id) else {
+            return;
+        };
+        let dx = left - board.selrect.left;
+        let dy = top - board.selrect.top;
+
+        self.touch_shape(id);
+        if dx != 0.0 || dy != 0.0 {
+            let ids = self.shapes.descendant_ids(&id);
+            // Touch first so each shape keeps its previous extrect.
+            for child_id in &ids {
+                self.touch_shape(*child_id);
+            }
+            self.shapes.translate_shapes(&ids, dx, dy);
+        }
+
+        if let Some(board) = self.shapes.get_mut(&id) {
+            board.set_selrect(left, top, right, bottom);
+        }
+    }
+
     pub fn touch_shape(&mut self, id: Uuid) {
         self.shapes.invalidate_ancestors_extrect(&id);
         if self.loading || !has_render_state() {
@@ -430,5 +459,38 @@ impl State {
             .get(&id)
             .map(|shape| shape.extrect(&self.shapes, 1.0));
         get_render_state().mark_touched_with_prev(id, prev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_board_selrect_moves_the_board_contents() {
+        let mut state = State::new();
+        state.shapes.initialize(3);
+        let [board, child, outside] = [1, 2, 3].map(|i| Uuid::from_u64_pair(0, i));
+        let board_shape = state.shapes.add_shape(board);
+        board_shape.set_selrect(100.0, 100.0, 300.0, 200.0);
+        board_shape.add_child(child);
+        state
+            .shapes
+            .add_shape(child)
+            .set_selrect(110.0, 120.0, 130.0, 140.0);
+        state
+            .shapes
+            .add_shape(outside)
+            .set_selrect(0.0, 0.0, 10.0, 10.0);
+
+        state.set_board_selrect(board, 150.0, 90.0, 350.0, 190.0);
+
+        let ltrb = |id: Uuid| {
+            let r = state.shapes.get_raw(&id).expect("shape").selrect;
+            (r.left, r.top, r.right, r.bottom)
+        };
+        assert_eq!(ltrb(board), (150.0, 90.0, 350.0, 190.0));
+        assert_eq!(ltrb(child), (160.0, 110.0, 180.0, 130.0));
+        assert_eq!(ltrb(outside), (0.0, 0.0, 10.0, 10.0));
     }
 }

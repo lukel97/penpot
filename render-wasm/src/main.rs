@@ -459,6 +459,19 @@ pub extern "C" fn set_shape_selrect(left: f32, top: f32, right: f32, bottom: f32
     Ok(())
 }
 
+/// Sets the current board's selrect and moves its descendants with it.
+/// See `State::set_board_selrect`.
+#[no_mangle]
+#[wasm_error]
+pub extern "C" fn set_board_selrect(left: f32, top: f32, right: f32, bottom: f32) -> Result<()> {
+    with_state!(state, {
+        if let Some(id) = state.current_id {
+            state.set_board_selrect(id, left, top, right, bottom);
+        }
+    });
+    Ok(())
+}
+
 #[no_mangle]
 #[wasm_error]
 pub extern "C" fn set_shape_clip_content(clip_content: bool) -> Result<()> {
