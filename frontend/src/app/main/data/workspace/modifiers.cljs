@@ -9,6 +9,7 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.helpers :as cfh]
    [app.common.geom.matrix :as gmt]
    [app.common.geom.modifiers :as gm]
@@ -849,6 +850,26 @@
           (recur pending modif-tree))
         modif-tree))))
 
+(defn- closed-under-children?
+  "Whether every child of a shape in `transforms` is in it too."
+  [objects transforms]
+  (every? (fn [id]
+            (every? #(contains? transforms %)
+                    (dm/get-in objects [id :shapes])))
+          (keys transforms)))
+
+(defn- follows-board?
+  "Whether shape `id` makes the same move as its board, so in a
+  board-relative file its stored geometry does not change."
+  [objects transforms id transform]
+  (let [frame-id (dm/get-in objects [id :frame-id])]
+    (and (some? frame-id)
+         (not= frame-id uuid/zero)
+         ;; Only a board gives an offset (see `cbr`)
+         (cfh/frame-shape? objects frame-id)
+         (gmt/move? transform)
+         (= transform (get transforms frame-id)))))
+
 #_:clj-kondo/ignore
 (defn apply-wasm-modifiers
   [modif-tree & {:keys [ignore-constraints ignore-snap-pixel snap-ignore-axis undo-transation?
@@ -874,6 +895,10 @@
 
           (let [objects (dsh/lookup-page-objects state)
 
+                ;; Structure lookups need no absolute geometry: in
+                ;; board-relative files skip the view.
+                tree-objects (cbr/stored-objects objects)
+
                 geometry-entries
                 (parse-geometry-modifiers modif-tree)
 
@@ -896,7 +921,7 @@
                      (let [t (:transform data)
                            subtree-ids
                            (or (get subtree-ids-by-id id)
-                               (cfh/get-children-ids-with-self objects id))]
+                               (cfh/get-children-ids-with-self tree-objects id))]
                        (reduce (fn [a sid] (assoc a sid t)) acc subtree-ids)))
                    {}
                    geometry-entries)
@@ -911,7 +936,7 @@
                        (let [t (:transform data)
                              subtree-ids
                              (or (get subtree-ids-by-id id)
-                                 (cfh/get-children-ids-with-self objects id))]
+                                 (cfh/get-children-ids-with-self tree-objects id))]
                          (reduce (fn [a sid] (assoc a sid t)) acc subtree-ids)))
                      {}
                      geometry-entries)
@@ -922,17 +947,36 @@
                   :else
                   (into {} (wasm.api/propagate-modifiers geometry-entries snap-pixel? snap-ignore-axis)))
 
+                ;; Board-relative files store shapes relative to their
+                ;; board: a shape that makes the same move as its board
+                ;; follows it with no change of its own. Needs every
+                ;; moved shape's children to move, or the builder would
+                ;; drag along shapes that stay.
+                follow-boards?
+                (and translation?
+                     (cbr/absolute-objects? objects)
+                     (closed-under-children? tree-objects transforms))
+
+                commit-transforms
+                (if follow-boards?
+                  (into {}
+                        (remove (fn [[id transform]]
+                                  (follows-board? tree-objects transforms id transform)))
+                        transforms)
+                  transforms)
+
                 transform-shape
                 (cached-transform transforms)
 
                 ignore-tree
-                (calculate-ignore-tree-wasm transforms objects transform-shape)
+                (calculate-ignore-tree-wasm commit-transforms objects transform-shape)
 
                 options
                 (-> params
                     (assoc :reg-objects? true)
                     (assoc :ignore-tree ignore-tree)
                     (assoc :translation? translation?)
+                    (assoc :move-frame-contents follow-boards?)
                     ;; Attributes that can change in the transform. This
                     ;; way we don't have to check all the attributes
                     (assoc :attrs transform-attrs))
@@ -940,8 +984,17 @@
                 modif-tree
                 (propagate-structure-modifiers modif-tree (dsh/lookup-page-objects state))
 
-                ids
+                ;; Guides and comments of nested boards move as well
+                moved-ids
                 (into (set (keys modif-tree)) xf:without-uuid-zero (keys transforms))
+
+                ids
+                (if follow-boards?
+                  (into #{}
+                        (filter #(or (contains? commit-transforms %)
+                                     (not (contains? transforms %))))
+                        moved-ids)
+                  moved-ids)
 
                 options
                 (cond-> options
@@ -969,7 +1022,7 @@
                (rx/empty))
              (rx/of
               (clear-local-transform)
-              (ptk/event ::dwg/move-frame-guides {:ids ids :transforms transforms})
+              (ptk/event ::dwg/move-frame-guides {:ids moved-ids :transforms transforms})
               (ptk/event ::dwcm/move-frame-comment-threads transforms)
               (dwsh/update-shapes ids update-shape options))
 
