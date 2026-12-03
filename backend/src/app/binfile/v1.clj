@@ -14,6 +14,7 @@
    [app.common.data.macros :as dm]
    [app.common.exceptions :as ex]
    [app.common.features :as cfeat]
+   [app.common.files.board-relative :as cbr]
    [app.common.fressian :as fres]
    [app.common.logging :as l]
    [app.common.spec :as us]
@@ -359,8 +360,11 @@
                        embed-assets
                        (update :data #(bfc/embed-assets cfg % file-id))
 
+                       ;; Other instances may not read board-relative
+                       ;; geometry
                        :always
-                       (assoc :thumbnails thumbnails))
+                       (-> (cbr/absolutize-file)
+                           (assoc :thumbnails thumbnails)))
 
           media      (bfc/get-file-media cfg file)]
 

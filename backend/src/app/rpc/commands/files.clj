@@ -11,6 +11,7 @@
    [app.common.data.macros :as dm]
    [app.common.exceptions :as ex]
    [app.common.features :as cfeat]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.helpers :as cfh]
    [app.common.files.migrations :as fmg]
    [app.common.files.stats :as cfs]
@@ -461,7 +462,13 @@
                 (let [page (dm/get-in file [:data :pages-index resolved-page-id])]
                   (if (pmap/pointer-map? page)
                     (deref page)
-                    page)))]
+                    page)))
+
+        ;; Renderers read absolute geometry. Converted before pruning:
+        ;; an object's offset comes from the boards above it.
+        page  (cond-> page
+                (cbr/relative-data? (:data file))
+                (update :objects cbr/absolutize-objects))]
 
     (when-not perms
       (ex/raise :type :not-found
@@ -542,7 +549,9 @@
   [{:keys [data] :as file}]
   (let [load-objects
         (fn [sample]
-          (mapv #(ctf/load-component-objects data %) sample))
+          ;; Samples are drawn: they need absolute geometry
+          (let [data (cbr/absolute-data data)]
+            (mapv #(ctf/load-component-objects data %) sample)))
 
         [components variant-ids]
         (get-components-with-variants data)

@@ -8,6 +8,7 @@
   (:require
    [app.binfile.common :as bfc]
    [app.common.features :as cfeat]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.migrations :as fmg]
    [app.common.schema :as sm]
    [app.common.time :as ct]
@@ -104,6 +105,9 @@
                      (set/intersection cfeat/no-migration-features)
                      (set/difference cfeat/frontend-only-features)
                      (set/union features))
+
+        ;; New files store absolute geometry
+        features (disj features cbr/feature)
 
         params   (-> params
                      (assoc :profile-id profile-id)

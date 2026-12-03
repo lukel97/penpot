@@ -10,6 +10,7 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.features :as cfeat]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.helpers :as cfh]
    [app.common.geom.shapes :as gsh]
    [app.common.schema :as sm]
@@ -175,6 +176,10 @@
 
             page      (dm/get-in data [:pages-index page-id])
             page      (cond-> page (pmap/pointer-map? page) deref)
+            ;; The thumbnail renderer reads absolute geometry
+            page      (cond-> page
+                        (cbr/relative-data? data)
+                        (update :objects cbr/absolutize-objects))
             frame-ids (if (some? frame) (list frame-id) (map :id (ctt/get-frames (:objects page))))
 
             obj-ids   (map #(thc/fmt-object-id (:id file) page-id % "frame") frame-ids)

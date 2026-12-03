@@ -15,6 +15,7 @@
    [app.common.data.macros :as dm]
    [app.common.exceptions :as ex]
    [app.common.features :as cfeat]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.migrations :as-alias fmg]
    [app.common.files.tokens :as cfo]
    [app.common.json :as json]
@@ -290,8 +291,11 @@
                         (update :data #(bfc/absorb-unlinked-tokens-source
                                         cfg % (bfc/get-libraries cfg [file-id])))
 
+                        ;; Other instances may not read board-relative
+                        ;; geometry
                         :always
-                        (bfc/clean-file-features))))))
+                        (-> (cbr/absolutize-file)
+                            (bfc/clean-file-features)))))))
 
 (defn- export-storage-objects
   [{:keys [::output] :as cfg}]

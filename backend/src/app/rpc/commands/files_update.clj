@@ -10,6 +10,7 @@
    [app.common.data :as d]
    [app.common.exceptions :as ex]
    [app.common.features :as cfeat]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.changes :as cpc]
    [app.common.files.migrations :as fmg]
    [app.common.files.repair :as cfr]
@@ -314,6 +315,9 @@
     (let [file (assoc file :features
                       (-> features
                           (set/difference cfeat/frontend-only-features)
+                          ;; Only the conversion of the data tags a
+                          ;; file with board-relative geometry
+                          (disj cbr/feature)
                           (set/union (:features file))))
 
           ;; We need to preserve the original revn for the response

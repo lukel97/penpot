@@ -11,6 +11,7 @@
    [app.common.data :as d]
    [app.common.exceptions :as ex]
    [app.common.features :as cfeat]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.helpers :as cfh]
    [app.common.files.migrations :as fmg]
    [app.common.files.tokens :as cfo]
@@ -1009,7 +1010,8 @@
                                (set/union features)
                                ;; We never want to store
                                ;; frontend-only features on file
-                               (set/difference cfeat/frontend-only-features)))))]
+                               (set/difference cfeat/frontend-only-features))))
+                 (cbr/sync-file-feature))]
 
     (when (contains? cf/flags :file-schema-validation)
       (fval/validate-file-schema! file))
