@@ -85,17 +85,30 @@
     (reduce check-shape changes mod-obj-changes)))
 
 (defn generate-update-shapes
-  [changes ids update-fn objects {:keys [attrs changed-sub-attr changed-item-index ignore-tree ignore-touched with-objects? translation? skip-grid-reassignment?]}]
-  (let [changes   (reduce
-                   (fn [changes id]
-                     (let [opts {:attrs attrs
-                                 :ignore-geometry? (get ignore-tree id)
-                                 :ignore-touched ignore-touched
-                                 :with-objects? with-objects?}]
-                       (pcb/update-shapes changes [id] update-fn (d/without-nils opts))))
-                   (cond-> changes
-                     (some? objects) (pcb/with-objects objects))
-                   ids)
+  "With board-relative objects, `move-frame-contents` lets the contents of
+  a moved board follow it without writing them (see `pcb/update-shapes`)."
+  [changes ids update-fn objects {:keys [attrs changed-sub-attr changed-item-index ignore-tree ignore-touched with-objects? translation? skip-grid-reassignment? move-frame-contents]}]
+  (let [changes   (cond-> changes
+                    (some? objects) (pcb/with-objects objects))
+        changes   (if (pcb/relative? changes)
+                    ;; One call: every shape is converted with the new
+                    ;; board offsets of the whole batch.
+                    (pcb/update-shapes changes ids update-fn
+                                       (d/without-nils
+                                        {:attrs attrs
+                                         :ignore-geometry? (or ignore-tree {})
+                                         :ignore-touched ignore-touched
+                                         :with-objects? with-objects?
+                                         :move-frame-contents move-frame-contents}))
+                    (reduce
+                     (fn [changes id]
+                       (let [opts {:attrs attrs
+                                   :ignore-geometry? (get ignore-tree id)
+                                   :ignore-touched ignore-touched
+                                   :with-objects? with-objects?}]
+                         (pcb/update-shapes changes [id] update-fn (d/without-nils opts))))
+                     changes
+                     ids))
         ;; Translation keeps cell assignments; direction changes reflow them
         ;; explicitly.
         grid-ids (when-not (or translation? skip-grid-reassignment?)

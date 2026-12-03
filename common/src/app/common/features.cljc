@@ -55,7 +55,8 @@
     "text-editor-wasm/v1"
     "text-editor-wasm/v1-html-paste"
     "render-wasm/v1"
-    "variants/v1"})
+    "variants/v1"
+    "fdata/relative-geometry"})
 
 ;; A set of features enabled by default
 (def default-features
@@ -93,7 +94,8 @@
 ;; or modifying a file or creating or modifying a team
 (def no-team-inheritable-features
   #{"fdata/path-data"
-    "fdata/shape-data-type"})
+    "fdata/shape-data-type"
+    "fdata/relative-geometry"})
 
 ;; This is a set of features that does not require an explicit
 ;; migration like components/v2 or the migration is not mandatory to
@@ -104,6 +106,10 @@
         "design-tokens/v1"
         "fdata/shape-data-type"
         "fdata/path-data"
+        ;; Files are converted one by one (see the backend srepl proc
+        ;; `app.srepl.procs.relative-geometry`); the feature on a file
+        ;; follows its data, never the team or the client.
+        "fdata/relative-geometry"
         "tokens/numeric-input"
         "variants/v1"}
       (into frontend-only-features)
@@ -134,6 +140,7 @@
     :feature-render-wasm "render-wasm/v1"
     :feature-variants "variants/v1"
     :feature-token-input "tokens/numeric-input"
+    :feature-relative-geometry "fdata/relative-geometry"
     nil))
 
 (defn migrate-legacy-features

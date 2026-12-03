@@ -9,6 +9,7 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.features :as cfeat]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.defaults :refer [version]]
    [app.common.files.helpers :as cfh]
    [app.common.files.tokens :as cfo]
@@ -77,7 +78,10 @@
 (def schema:options
   [:map {:title "FileOptions"}
    [:components-v2 {:optional true} ::sm/boolean]
-   [:base-font-size {:optional true} :string]])
+   [:base-font-size {:optional true} :string]
+   ;; Shape geometry is stored relative to its board, see
+   ;; `app.common.files.board-relative`
+   [:relative-geometry {:optional true} ::sm/boolean]])
 
 (def schema:data
   [:map {:title "FileData"}
@@ -629,11 +633,28 @@
            ;; builds {:selrect nil :points []} and index-by :id stores it
            ;; under nil, which later fails duplicate-file schema checks.
            shapes         (into [] (keep #(get page-objects %)) ids)
-           objects        (->> shapes
-                               ;; when it is an undo of a cut-paste, we need to undo the movement
-                               ;; of the shapes so we need to move them delta
-                               (map #(gsh/move % delta))
-                               (d/index-by :id))]
+           ;; when it is an undo of a cut-paste, we need to undo the movement
+           ;; of the shapes so we need to move them delta
+           move           #(gsh/move % delta)
+           ;; With stored board-relative geometry, a shape whose board
+           ;; stays in the page is stored absolute in the component, where
+           ;; that board is missing (offset 0). The other shapes stay
+           ;; relative to their board in the component and move with it.
+           ;; An absolute view (display callers) gives absolute objects.
+           shapes         (if (and (cbr/relative-data? file-data)
+                                   (not (cbr/absolute-objects? page-objects)))
+                            (let [ids (set ids)]
+                              (mapv (fn [shape]
+                                      (let [frame-id (:frame-id shape)]
+                                        (if (contains? ids frame-id)
+                                          shape
+                                          (-> shape
+                                              (cbr/translate-by-offset
+                                               (cbr/stored-frame-offset page-objects frame-id))
+                                              (move)))))
+                                    shapes))
+                            (mapv move shapes))
+           objects        (d/index-by :id shapes)]
        (when (not= (count shapes) (count ids))
          (l/wrn :hint "skipping missing shapes when loading component objects"
                 :component-id (str (:id component))
@@ -773,7 +794,10 @@
                                                         grid-gap)))))
             position (reduce compare-pos
                              (gpt/point 0 0)
-                             (ctn/shapes-seq library-page))]
+                             (ctn/shapes-seq
+                              (cond-> library-page
+                                (cbr/relative-data? file-data)
+                                (cbr/absolute-container))))]
         [file-data (:id library-page) position])
       (let [library-page (ctp/make-empty-page {:id (uuid/next) :name "Main components"})]
         [(ctpl/add-page file-data library-page) (:id library-page) (gpt/point 0 0)]))))
@@ -782,13 +806,19 @@
   [file-data used-components library-data]
   (let [grid-gap 50
 
+        ;; Main instances are built in absolute space: from the library
+        ;; read as absolute, then stored in the file's own space.
+        library-data (cbr/absolute-data library-data)
+        relative?    (cbr/relative-data? file-data)
+
         ; Search for the library page. If not exists, create it.
         [file-data page-id start-pos]
         (get-or-add-library-page file-data grid-gap)
 
         absorb-component
         (fn [file-data [component instances] position]
-          (let [page (ctpl/get-page file-data page-id)
+          (let [page (cond-> (ctpl/get-page file-data page-id)
+                       relative? (cbr/absolute-container))
 
                 ; Make a new main instance for the component
                 [main-instance-shape main-instance-shapes]
@@ -800,10 +830,11 @@
                                               :keep-ids? true})
 
                 main-instance-shapes
-                (map #(cond-> %
-                        (some? (:component-file %))
-                        (assoc :component-file (:id file-data)))
-                     main-instance-shapes)
+                (cond->> (map #(cond-> %
+                                 (some? (:component-file %))
+                                 (assoc :component-file (:id file-data)))
+                              main-instance-shapes)
+                  relative? (cbr/to-stored-shapes (:objects page)))
 
                 ; Add all shapes of the main instance to the library page
                 add-main-instance-shapes

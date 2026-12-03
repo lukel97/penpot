@@ -27,6 +27,7 @@ Model, schema, and persistence shape:
 
 Geometry and layout:
 - Shape geometry invariants, coordinate drift and approximate comparisons: `mem:common/geometry`.
+- Reading or writing shape geometry, or building changes by hand, in files that may store it relative to boards: `mem:common/board-relative`.
 - Layout/grid assignment, deassignment, metadata cleanup, and auto-positioning: `mem:common/layout`.
 
 Change pipeline, validation, and migrations:

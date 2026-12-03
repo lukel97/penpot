@@ -9,6 +9,7 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.changes-builder :as pcb]
    [app.common.files.helpers :as cfh]
    [app.common.files.variant :as cfv]
@@ -1542,7 +1543,7 @@
                                    :id (:id shape')
                                    :ignore-touched true})))
 
-        changes' (reduce add-obj-change changes new-shapes)
+        changes' (reduce add-obj-change changes (cbr/to-stored-shapes (:objects container) new-shapes))
         changes' (update changes' :redo-changes conj (make-change
                                                       container
                                                       {:type :reg-objects
@@ -1655,7 +1656,8 @@
                                   :page-id (:id page)
                                   :ignore-touched true}))
 
-        changes' (reduce add-obj-change changes new-shapes)
+        changes' (reduce add-obj-change changes
+                         (cbr/to-stored-shapes (:objects component-container) new-shapes))
         changes' (update changes' :redo-changes conj {:type :reg-objects
                                                       :component-id (:id component)
                                                       :shapes all-parents})
@@ -1695,8 +1697,11 @@
                                     :id id
                                     :ignore-touched true})))
 
+        ;; Undo adds the shapes back as stored
+        stored     (cbr/stored-objects objects)
+
         add-undo-change (fn [changes id]
-                          (let [shape' (get objects id)]
+                          (let [shape' (get stored id)]
                             (update changes :undo-changes conj
                                     (make-change
                                      container
@@ -1906,10 +1911,29 @@
       (seq applied-tokens)
       (update-tokens container dest-shape origin-shape applied-tokens))))
 
+(defn- stored-geometry-operations
+  "Sync reads absolute shapes; converts the geometry values of the `:set`
+  `operations` on `dest-shape` to the stored space. Its board may be new
+  in `changes` (variant switch)."
+  [changes container dest-shape operations]
+  (let [objects (:objects container)
+        objects (if (contains? objects (:frame-id dest-shape))
+                  objects
+                  (pcb/get-objects changes))
+        convert (fn [{:keys [type attr] :as op}]
+                  (if (and (= :set type) (contains? cbr/geometry-attrs attr))
+                    (update op :val #(cbr/to-stored-attr objects dest-shape attr %))
+                    op))]
+    (if (cbr/absolute-objects? objects)
+      (map convert operations)
+      operations)))
+
 (defn- add-update-attr-changes
   [changes dest-shape container roperations uoperations]
   (let [all-parents (cfh/get-parent-ids (:objects container)
-                                        (:id dest-shape))]
+                                        (:id dest-shape))
+        roperations (vec (stored-geometry-operations changes container dest-shape roperations))
+        uoperations (stored-geometry-operations changes container dest-shape uoperations)]
     (-> changes
         (update :redo-changes conj (make-change
                                     container

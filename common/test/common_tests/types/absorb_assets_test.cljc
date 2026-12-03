@@ -7,6 +7,7 @@
 (ns common-tests.types.absorb-assets-test
   (:require
    [app.common.data :as d]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.changes-builder :as pcb]
    [app.common.files.validate :as cfv]
    [app.common.logic.shapes :as cls]
@@ -103,6 +104,61 @@
     (t/is (some? (:objects card')) "the deleted component keeps its shapes")
     (t/is (empty? library-refs') "no shape points to the library")
     (t/is (nil? errors'))))
+
+(defn- setup-board-library
+  "A component whose main root is a board at (100, 100) with a child at
+  (110, 120)."
+  []
+  (-> (thf/sample-file :library :is-shared true)
+      (tho/add-frame :main-root :x 100 :y 100 :width 100 :height 100)
+      (tho/add-rect :main-child :parent-label :main-root :x 110 :y 120 :width 10 :height 10)
+      (thc/make-component :component1 :main-root)))
+
+(defn- relativize
+  [file]
+  (ctf/update-file-data file cbr/relativize-data))
+
+(defn- absorbed-child-offset
+  "Absolute offset of the absorbed main's child from its root."
+  [file]
+  (let [data    (cbr/absolute-data (ctf/file-data file))
+        page    (d/seek #(= "Main components" (:name %)) (ctpl/pages-seq data))
+        objects (:objects page)
+        root    (get objects (thi/id :main-root))
+        child   (get objects (thi/id :main-child))]
+    [(double (- (:x child) (:x root)))
+     (double (- (:y child) (:y root)))]))
+
+(t/deftest absorb-a-relative-library-into-an-absolute-file
+  (let [library (relativize (setup-board-library))
+        file    (-> (thf/sample-file :file)
+                    (thc/instantiate-component :component1 :copy-root :library library))
+        file'   (ctf/update-file-data file #(ctf/absorb-assets % (:data library)))]
+    (t/is (not (cbr/relative-data? (ctf/file-data file'))))
+    (t/is (= [10.0 20.0] (absorbed-child-offset file')))))
+
+(t/deftest absorb-an-absolute-library-into-a-relative-file
+  (let [library (setup-board-library)
+        ;; The existing main lands the new one at (0, 400), off the origin
+        file    (-> (thf/sample-file :file)
+                    (thc/instantiate-component :component1 :copy-root :library library)
+                    (thf/add-sample-page :main-page :name "Main components")
+                    (tho/add-rect :other-main :x 300 :y 300 :width 50 :height 50)
+                    (relativize))
+        file'   (ctf/update-file-data file #(ctf/absorb-assets % (:data library)))]
+    (t/is (cbr/relative-data? (ctf/file-data file')))
+    (t/is (= [10.0 20.0] (absorbed-child-offset file')))))
+
+(t/deftest absorb-a-relative-library-into-a-relative-file
+  (let [library (relativize (setup-board-library))
+        file    (-> (thf/sample-file :file)
+                    (thc/instantiate-component :component1 :copy-root :library library)
+                    (thf/add-sample-page :main-page :name "Main components")
+                    (tho/add-rect :other-main :x 300 :y 300 :width 50 :height 50)
+                    (relativize))
+        file'   (ctf/update-file-data file #(ctf/absorb-assets % (:data library)))]
+    (t/is (cbr/relative-data? (ctf/file-data file')))
+    (t/is (= [10.0 20.0] (absorbed-child-offset file')))))
 
 (t/deftest absorb-colors
   (let [;; Setup

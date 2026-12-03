@@ -8,6 +8,7 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.changes :as cfc]
    [app.common.files.helpers :as cfh]
    [app.common.files.tokens :as cfo]
@@ -100,9 +101,16 @@
     (vary-meta changes assoc ::component-id (:id container))))
 
 (defn with-objects
+  "Sets the objects the builder works on. Passing an absolute view of
+  board-relative objects (`cbr/absolute-objects`) makes the builder
+  convert the absolute shapes it gets to the stored space."
   [changes objects]
-  (let [fdata (ctf/make-file-data (uuid/next) uuid/zero)
-        fdata (assoc-in fdata [:pages-index uuid/zero :objects] objects)]
+  (let [relative? (cbr/absolute-objects? objects)
+        fdata     (ctf/make-file-data (uuid/next) uuid/zero)
+        fdata     (cond-> (assoc-in fdata [:pages-index uuid/zero :objects]
+                                    (cbr/stored-objects objects))
+                    relative?
+                    (cbr/mark-relative))]
     (vary-meta changes assoc
                ::file-data fdata
                ::applied-changes-count 0)))
@@ -110,8 +118,9 @@
 (defn with-file-data
   [changes fdata]
   (let [page-id (::page-id (meta changes))
-        fdata (assoc-in fdata [:pages-index uuid/zero]
-                        (get-in fdata [:pages-index page-id]))]
+        fdata   (cbr/stored-data fdata)
+        fdata   (assoc-in fdata [:pages-index uuid/zero]
+                          (get-in fdata [:pages-index page-id]))]
     (vary-meta changes assoc
                ::file-data fdata
                ::applied-changes-count 0)))
@@ -119,7 +128,7 @@
 (defn with-library-data
   [changes data]
   (vary-meta changes assoc
-             ::library-data data))
+             ::library-data (cbr/stored-data data)))
 
 (defn amend-last-change
   "Modify the last redo-changes added with an update function."
@@ -177,10 +186,24 @@
    (contains? (meta changes) ::file-data)
    "Call (with-file-data) before using this function"))
 
-(defn lookup-objects
+(defn relative?
+  "True when the builder works on board-relative objects."
+  [changes]
+  (cbr/relative-data? (::file-data (meta changes))))
+
+(defn- lookup-stored-objects
   [changes]
   (let [data (::file-data (meta changes))]
     (dm/get-in data [:pages-index uuid/zero :objects])))
+
+(defn lookup-objects
+  "The builder objects, with absolute geometry."
+  [changes]
+  (let [data    (::file-data (meta changes))
+        objects (dm/get-in data [:pages-index uuid/zero :objects])]
+    (if (cbr/relative-data? data)
+      (cbr/absolute-objects objects)
+      objects)))
 
 (defn apply-changes-local
   [changes & {:keys [apply-to-library?]}]
@@ -238,7 +261,7 @@
 (defn add-page
   [changes {:keys [id] :as page}]
   (-> changes
-      (update :redo-changes conj {:type :add-page :id id :page page})
+      (update :redo-changes conj {:type :add-page :id id :page (cbr/stored-container page)})
       (update :undo-changes conj {:type :del-page :id id})
       (apply-changes-local)))
 
@@ -350,7 +373,7 @@
     (assert (some? page-id) "page must have a valid :id")
     (-> changes
         (update :redo-changes conj {:type :del-page :id page-id})
-        (update :undo-changes conj {:type :add-page :id page-id :page page})
+        (update :undo-changes conj {:type :add-page :id page-id :page (cbr/stored-container page)})
         (apply-changes-local))))
 
 (defn move-page
@@ -449,11 +472,15 @@
   ([changes obj {:keys [index ignore-touched] :or {index ::undefined ignore-touched false}}]
    (assert-page-id! changes)
    (assert-objects! changes)
-   (let [obj (cond-> (cts/check-shape obj)
-               (not= index ::undefined)
-               (assoc ::index index))
+   (let [objects (lookup-objects changes)
+         obj     (cond-> (cts/check-shape obj)
+                   (not= index ::undefined)
+                   (assoc ::index index)
 
-         objects (lookup-objects changes)
+                   ;; Shapes come with absolute geometry
+                   (relative? changes)
+                   (as-> $ (cbr/to-stored objects $)))
+
          parent  (get objects (:parent-id obj))
 
          add-change
@@ -570,75 +597,294 @@
       (let [attrs (or attrs (d/concat-set (keys object) (keys new-obj)))]
         (filter (partial changed? object new-obj) attrs)))))
 
+(defn- update-shapes-absolute
+  [changes ids update-fn {:keys [attrs ignore-geometry? ignore-touched with-objects?]}]
+  (let [page-id      (::page-id (meta changes))
+        component-id (::component-id (meta changes))
+        objects      (lookup-objects changes)
+
+        generate-operations
+        (fn [attrs old new]
+          (loop [rops  []
+                 uops  '()
+                 attrs (seq attrs)]
+            (if-let [attr (first attrs)]
+              (let [old-val (get old attr)
+                    new-val (get new attr)
+                    changed? (not= old-val new-val)
+
+                    rops
+                    (cond-> rops
+                      changed?
+                      (conj  {:type :set :attr attr :val new-val
+                              :ignore-geometry ignore-geometry?
+                              :ignore-touched ignore-touched}))
+
+                    uops
+                    (cond-> uops
+                      changed?
+                      (conj  {:type :set :attr attr :val old-val
+                              :ignore-touched true}))]
+
+                (recur rops uops (rest attrs)))
+              [rops uops])))
+
+        update-shape
+        (fn [changes id]
+          (let [old-obj (get objects id)
+                new-obj (if with-objects? (update-fn old-obj objects) (update-fn old-obj))]
+            (if (= old-obj new-obj)
+              changes
+              (let [[rops uops] (-> (or attrs (d/concat-set (keys old-obj) (keys new-obj)))
+                                    (generate-operations old-obj new-obj))
+
+                    uops        (cond-> uops
+                                  (seq uops)
+                                  (conj {:type :set-touched :touched (:touched old-obj)}))
+
+                    change      (cond-> {:type :mod-obj :id id}
+                                  (some? page-id)
+                                  (assoc :page-id page-id)
+
+                                  (some? component-id)
+                                  (assoc :component-id component-id))]
+
+                (cond-> changes
+                  (seq rops)
+                  (update :redo-changes conj (assoc change :operations rops))
+
+                  (seq uops)
+                  (update :undo-changes conj (assoc change :operations (vec uops))))))))]
+
+    (-> (reduce update-shape changes ids)
+        (apply-changes-local))))
+
+(defn- get-frame-members
+  "Ids whose stored geometry is relative to board `frame-id`: its
+  descendants, down to and including nested boards."
+  [objects frame-id]
+  (letfn [(walk [result id]
+            (reduce (fn [result child-id]
+                      (let [child (get objects child-id)]
+                        (cond
+                          (nil? child)
+                          result
+
+                          (cfh/frame-shape? child)
+                          (conj! result child-id)
+
+                          :else
+                          (walk (conj! result child-id) child-id))))
+                    result
+                    (dm/get-in objects [id :shapes])))]
+    (persistent! (walk (transient []) frame-id))))
+
+(def ^:private size-attrs
+  #{:width :height :transform :transform-inverse :rotation})
+
+(defn- update-shapes-relative
+  "`update-shapes` for board-relative objects. `update-fn` sees and returns
+  absolute shapes; the operations carry stored values.
+
+  Every shape gets its new absolute shape from the objects as they were
+  before the batch. A shape is then stored relative to the new position
+  of its board. When a board in `ids` moves, the shapes inside it keep
+  their absolute position (their stored values are compensated), unless
+  `move-frame-contents` is set, in which case the ones not in `ids` move
+  along with the board and need no operation.
+
+  A shape's geometry attrs are written together, and only when one of
+  them really changed: a tight tolerance drops the float error of moving
+  values between spaces. An op whose absolute value did not change only
+  compensates a board move, so it neither checks geometry nor touches."
+  [changes ids update-fn {:keys [attrs ignore-geometry? ignore-touched with-objects? move-frame-contents]}]
+  (let [page-id      (::page-id (meta changes))
+        component-id (::component-id (meta changes))
+        stored       (lookup-stored-objects changes)
+        objects      (cbr/absolute-objects stored)
+
+        ignore-geometry-of
+        (if (and (ifn? ignore-geometry?) (not (boolean? ignore-geometry?)))
+          #(boolean (ignore-geometry? %))
+          (constantly (boolean ignore-geometry?)))
+
+        updates
+        (into []
+              (comp (distinct)
+                    (keep (fn [id]
+                            (when-let [old-obj (get objects id)]
+                              (let [new-obj (if with-objects?
+                                              (update-fn old-obj objects)
+                                              (update-fn old-obj))]
+                                [id old-obj new-obj])))))
+              ids)
+
+        new-by-id
+        (into {} (map (fn [[id _ new-obj]] [id new-obj])) updates)
+
+        attr-set
+        (some-> attrs set)
+
+        writes-attr?
+        (fn [attr]
+          (or (nil? attr-set) (contains? attr-set attr)))
+
+        offsets (volatile! {})
+
+        new-offset
+        (fn new-offset [frame-id depth]
+          (if (or (nil? frame-id) (= frame-id uuid/zero) (> depth 256))
+            cbr/zero-offset
+            (if-let [cached (get @offsets frame-id)]
+              cached
+              (let [frame  (get stored frame-id)
+                    result (cond
+                             (not (cfh/frame-shape? frame))
+                             cbr/zero-offset
+
+                             ;; The board moves only when its selrect is written
+                             (and (contains? new-by-id frame-id)
+                                  (writes-attr? :selrect))
+                             (cbr/shape-origin (get new-by-id frame-id))
+
+                             move-frame-contents
+                             (gpt/add (cbr/shape-origin frame)
+                                      (new-offset (get frame :frame-id) (inc depth)))
+
+                             :else
+                             (cbr/frame-offset objects frame-id))]
+                (vswap! offsets assoc frame-id result)
+                result))))
+
+        change-for
+        (fn [id]
+          (cond-> {:type :mod-obj :id id}
+            (some? page-id)
+            (assoc :page-id page-id)
+
+            (some? component-id)
+            (assoc :component-id component-id)))
+
+        ;; `old-abs` and `new-abs` are the absolute shapes, or nil for a
+        ;; pure compensation
+        generate-operations
+        (fn [attrs old new old-abs new-abs scale ignore-geometry ignore-touched]
+          (let [geometry-changed?
+                (some (fn [attr]
+                        (if (contains? cbr/geometry-attrs attr)
+                          (not (cbr/geometry-close? attr (get old attr) (get new attr) scale))
+                          ;; The size goes with the selrect and points
+                          (and (contains? size-attrs attr)
+                               (not= (get old attr) (get new attr)))))
+                      attrs)]
+            (loop [rops  []
+                   uops  '()
+                   attrs (seq attrs)]
+              (if-let [attr (first attrs)]
+                (let [old-val   (get old attr)
+                      new-val   (get new attr)
+                      geometry? (contains? cbr/geometry-attrs attr)
+                      changed?  (and (or geometry-changed? (not geometry?))
+                                     (not= old-val new-val))
+                      moved?    (and geometry?
+                                     (some? new-abs)
+                                     (not= (get old-abs attr) (get new-abs attr)))]
+                  (recur (cond-> rops
+                           changed?
+                           (conj {:type :set :attr attr :val new-val
+                                  :ignore-geometry (if (or moved? (not geometry?)) ignore-geometry true)
+                                  :ignore-touched (if (or moved? (not geometry?)) ignore-touched true)}))
+                         (cond-> uops
+                           changed?
+                           (conj {:type :set :attr attr :val old-val
+                                  :ignore-touched true}))
+                         (rest attrs)))
+                [rops uops]))))
+
+        add-operations
+        (fn [changes id rops uops old-touched]
+          (let [uops (cond-> uops
+                       (seq uops)
+                       (conj {:type :set-touched :touched old-touched}))]
+            (cond-> changes
+              (seq rops)
+              (update :redo-changes conj (assoc (change-for id) :operations rops))
+
+              (seq uops)
+              (update :undo-changes conj (assoc (change-for id) :operations (vec uops))))))
+
+        update-shape
+        (fn [changes [id old-obj new-obj]]
+          (let [old-stored (get stored id)
+                frame-id   (if (and (writes-attr? :frame-id)
+                                    (not= (get new-obj :frame-id) (get old-obj :frame-id)))
+                             (get new-obj :frame-id)
+                             (get old-stored :frame-id))
+                old-offset (cbr/frame-offset objects (get old-stored :frame-id))
+                offset     (new-offset frame-id 0)]
+            (if (and (identical? old-obj new-obj) (= offset old-offset))
+              changes
+              (let [new-stored  (cbr/untranslate-by-offset new-obj offset)
+                    scale       (cbr/offset-scale offset old-offset)
+                    [rops uops] (generate-operations (or attrs (d/concat-set (keys old-stored) (keys new-stored)))
+                                                     old-stored new-stored old-obj new-obj scale
+                                                     (ignore-geometry-of id) ignore-touched)]
+                (add-operations changes id rops uops (:touched old-stored))))))
+
+        ;; Shapes inside a moved board that keep their absolute position
+        compensate-board
+        (fn [changes [id old-obj _]]
+          (if (or move-frame-contents
+                  (= id uuid/zero)
+                  (not (cfh/frame-shape? old-obj)))
+            changes
+            (let [old-origin (cbr/frame-offset objects id)
+                  new-origin (new-offset id 0)
+                  delta      (gpt/subtract old-origin new-origin)]
+              (if (cbr/zero-offset? delta)
+                changes
+                (reduce
+                 (fn [changes member-id]
+                   (let [member (get stored member-id)]
+                     (if (or (contains? new-by-id member-id)
+                             (not= id (get member :frame-id)))
+                       changes
+                       (let [moved (cbr/translate-by-offset member delta)
+                             scale (cbr/offset-scale old-origin new-origin)
+                             [rops uops] (generate-operations cbr/geometry-attrs member moved nil nil scale true true)]
+                         (add-operations changes member-id rops uops (:touched member))))))
+                 changes
+                 (get-frame-members stored id))))))]
+
+    (as-> changes $
+      (reduce update-shape $ updates)
+      (reduce compensate-board $ updates)
+      (apply-changes-local $))))
+
 (defn update-shapes
   "Calculate the changes and undos to be done when a function is applied to a
-  single object"
+  single object.
+
+  With board-relative objects, `ignore-geometry?` may also be a map or
+  function from id to boolean, and `move-frame-contents` makes the
+  contents of a moved board follow it (see `update-shapes-relative`)."
   ([changes ids update-fn]
    (update-shapes changes ids update-fn nil))
 
-  ([changes ids update-fn {:keys [attrs ignore-geometry? ignore-touched with-objects?]
+  ([changes ids update-fn {:keys [attrs ignore-geometry? ignore-touched with-objects? move-frame-contents]
                            :or {ignore-geometry? false ignore-touched false with-objects? false}}]
    (assert-container-id! changes)
    (assert-objects! changes)
-   (let [page-id      (::page-id (meta changes))
-         component-id (::component-id (meta changes))
-         objects      (lookup-objects changes)
-
-         generate-operations
-         (fn [attrs old new]
-           (loop [rops  []
-                  uops  '()
-                  attrs (seq attrs)]
-             (if-let [attr (first attrs)]
-               (let [old-val (get old attr)
-                     new-val (get new attr)
-                     changed? (not= old-val new-val)
-
-                     rops
-                     (cond-> rops
-                       changed?
-                       (conj  {:type :set :attr attr :val new-val
-                               :ignore-geometry ignore-geometry?
-                               :ignore-touched ignore-touched}))
-
-                     uops
-                     (cond-> uops
-                       changed?
-                       (conj  {:type :set :attr attr :val old-val
-                               :ignore-touched true}))]
-
-                 (recur rops uops (rest attrs)))
-               [rops uops])))
-
-         update-shape
-         (fn [changes id]
-           (let [old-obj (get objects id)
-                 new-obj (if with-objects? (update-fn old-obj objects) (update-fn old-obj))]
-             (if (= old-obj new-obj)
-               changes
-               (let [[rops uops] (-> (or attrs (d/concat-set (keys old-obj) (keys new-obj)))
-                                     (generate-operations old-obj new-obj))
-
-                     uops        (cond-> uops
-                                   (seq uops)
-                                   (conj {:type :set-touched :touched (:touched old-obj)}))
-
-                     change      (cond-> {:type :mod-obj :id id}
-                                   (some? page-id)
-                                   (assoc :page-id page-id)
-
-                                   (some? component-id)
-                                   (assoc :component-id component-id))]
-
-                 (cond-> changes
-                   (seq rops)
-                   (update :redo-changes conj (assoc change :operations rops))
-
-                   (seq uops)
-                   (update :undo-changes conj (assoc change :operations (vec uops))))))))]
-
-     (-> (reduce update-shape changes ids)
-         (apply-changes-local)))))
+   ;; Built anew: some callers pass a vector of attrs in place of the
+   ;; options map, which destructures to the defaults.
+   (let [options {:attrs                attrs
+                  :ignore-geometry?     ignore-geometry?
+                  :ignore-touched       ignore-touched
+                  :with-objects?        with-objects?
+                  :move-frame-contents  move-frame-contents}]
+     (if (relative? changes)
+       (update-shapes-relative changes ids update-fn options)
+       (update-shapes-absolute changes ids update-fn options)))))
 
 (defn- add-remove-objects-changes
   [changes page-id objects ids {:keys [ignore-touched allow-altering-copies]
@@ -653,9 +899,16 @@
                   ignore-touched
                   (assoc :ignore-touched true))))
 
+        ;; Undo restores the shape as stored
+        stored (cbr/stored-objects objects)
+
+        ;; Undo runs the list from its head: deepest first here puts boards
+        ;; back before their contents, which are stored relative to them
+        undo-ids (sort-by (fn [id] (- (count (cfh/get-parent-ids objects id)))) (vec ids))
+
         add-undo-change-shape
         (fn [change-set id]
-          (let [shape (get objects id)]
+          (let [shape (get stored id)]
             (cond-> change-set
               (some? shape)
               (conj {:type :add-obj
@@ -688,7 +941,7 @@
         (update :redo-changes #(reduce add-redo-change % ids))
         (update :undo-changes #(as-> % $
                                  (reduce add-undo-change-parent $ ids)
-                                 (reduce add-undo-change-shape $ ids))))))
+                                 (reduce add-undo-change-shape $ undo-ids))))))
 
 (defn remove-objects
   ([changes ids] (remove-objects changes ids nil))
@@ -781,8 +1034,12 @@
   (assert-page-id! changes)
   (assert-objects! changes)
   (-> changes
+      ;; Groups and bools share the board of their children, so with
+      ;; board-relative objects they can be resized in the stored space.
       (add-resize-parents-changes (::page-id (meta changes))
-                                  (lookup-objects changes)
+                                  (if (relative? changes)
+                                    (lookup-stored-objects changes)
+                                    (lookup-objects changes))
                                   ids)
       (apply-changes-local)))
 
@@ -1253,12 +1510,14 @@
     changes))
 
 (defn get-library-data
+  "The library data after the changes so far, with absolute geometry."
   [changes]
-  (::library-data (meta changes)))
+  (cbr/absolute-data (::library-data (meta changes))))
 
 (defn get-objects
+  "The builder objects after the changes so far, with absolute geometry."
   [changes]
-  (dm/get-in (::file-data (meta changes)) [:pages-index uuid/zero :objects]))
+  (lookup-objects changes))
 
 (defn get-page
   [changes]

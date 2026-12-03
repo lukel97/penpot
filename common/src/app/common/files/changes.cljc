@@ -9,6 +9,7 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.exceptions :as ex]
+   [app.common.files.board-relative :as cbr]
    [app.common.files.helpers :as cfh]
    [app.common.files.tokens :as cfo]
    [app.common.geom.point :as gpt]
@@ -811,119 +812,137 @@
 (defmethod process-change :mov-objects
   ;; FIXME: ignore-touched is no longer used, so we can consider it deprecated
   [data {:keys [parent-id shapes index page-id component-id #_ignore-touched after-shape allow-altering-copies syncing]}]
-  (letfn [(calculate-invalid-targets [objects shape-id]
-            (let [reduce-fn #(into %1 (calculate-invalid-targets objects %2))]
-              (->> (get-in objects [shape-id :shapes])
-                   (reduce reduce-fn #{shape-id}))))
+  (let [relative? (cbr/relative-data? data)]
+    (letfn [(calculate-invalid-targets [objects shape-id]
+              (let [reduce-fn #(into %1 (calculate-invalid-targets objects %2))]
+                (->> (get-in objects [shape-id :shapes])
+                     (reduce reduce-fn #{shape-id}))))
 
-          ;; Avoid placing a shape as a direct or indirect child of itself, or
-          ;; inside its main component if it's in a copy, or inside a copy, or
-          ;; from a copy
-          ;; The worker replays this on trimmed shapes: see `app.worker.trim`.
-          (is-valid-move? [objects shape-id]
-            (let [invalid-targets (calculate-invalid-targets objects shape-id)
-                  shape (get objects shape-id)]
-              (and shape
-                   (not (invalid-targets parent-id))
-                   (not (cfh/components-nesting-loop? objects shape-id parent-id))
-                   (or
-                    ;; In some cases (like a component
-                    ;; swap) it's allowed to change the
-                    ;; structure of a copy
-                    allow-altering-copies
+            ;; Avoid placing a shape as a direct or indirect child of itself, or
+            ;; inside its main component if it's in a copy, or inside a copy, or
+            ;; from a copy
+            ;; The worker replays this on trimmed shapes: see `app.worker.trim`.
+            (is-valid-move? [objects shape-id]
+              (let [invalid-targets (calculate-invalid-targets objects shape-id)
+                    shape (get objects shape-id)]
+                (and shape
+                     (not (invalid-targets parent-id))
+                     (not (cfh/components-nesting-loop? objects shape-id parent-id))
+                     (or
+                      ;; In some cases (like a component
+                      ;; swap) it's allowed to change the
+                      ;; structure of a copy
+                      allow-altering-copies
 
-                    ;; DEPRECATED, remove once v2.12 released
-                    syncing
+                      ;; DEPRECATED, remove once v2.12 released
+                      syncing
 
-                    (and
-                     ;; We don't want to change the structure of component copies
-                     (not (ctk/in-component-copy? (get objects (:parent-id shape))))
-                     ;; We need to check the origin and target frames
-                     (not (ctk/in-component-copy? (get objects parent-id))))))))
+                      (and
+                       ;; We don't want to change the structure of component copies
+                       (not (ctk/in-component-copy? (get objects (:parent-id shape))))
+                       ;; We need to check the origin and target frames
+                       (not (ctk/in-component-copy? (get objects parent-id))))))))
 
-          (insert-items [prev-shapes index shapes]
-            (let [prev-shapes (or prev-shapes [])]
-              (if index
-                (d/insert-at-index prev-shapes index shapes)
-                (cfh/append-at-the-end prev-shapes shapes))))
+            (insert-items [prev-shapes index shapes]
+              (let [prev-shapes (or prev-shapes [])]
+                (if index
+                  (d/insert-at-index prev-shapes index shapes)
+                  (cfh/append-at-the-end prev-shapes shapes))))
 
-          (add-to-parent [parent index shapes]
-            (update parent :shapes
-                    (fn [parent-shapes]
-                      (-> parent-shapes
-                          (insert-items index shapes)
-                          ;; We need to ensure that no `nil` in the shapes list
-                          ;; after adding all the incoming shapes to the parent.
-                          (d/vec-without-nils)))))
+            (add-to-parent [parent index shapes]
+              (update parent :shapes
+                      (fn [parent-shapes]
+                        (-> parent-shapes
+                            (insert-items index shapes)
+                            ;; We need to ensure that no `nil` in the shapes list
+                            ;; after adding all the incoming shapes to the parent.
+                            (d/vec-without-nils)))))
 
-          (remove-from-old-parent [old-objects objects shape-id]
-            (let [prev-parent-id (dm/get-in old-objects [shape-id :parent-id])]
-              ;; Do nothing if the parent id of the shape is the same as
-              ;; the new destination target parent id.
-              (if (= prev-parent-id parent-id)
-                objects
-                (d/update-in-when objects [prev-parent-id :shapes]
-                                  (fn [shapes]
-                                    (-> shapes
-                                        (d/without-obj shape-id)
-                                        (d/vec-without-nils)))))))
+            (remove-from-old-parent [old-objects objects shape-id]
+              (let [prev-parent-id (dm/get-in old-objects [shape-id :parent-id])]
+                ;; Do nothing if the parent id of the shape is the same as
+                ;; the new destination target parent id.
+                (if (= prev-parent-id parent-id)
+                  objects
+                  (d/update-in-when objects [prev-parent-id :shapes]
+                                    (fn [shapes]
+                                      (-> shapes
+                                          (d/without-obj shape-id)
+                                          (d/vec-without-nils)))))))
 
-          (update-parent-id [objects id]
-            (d/update-when objects id assoc :parent-id parent-id))
+            (update-parent-id [objects id]
+              (d/update-when objects id assoc :parent-id parent-id))
 
-          ;; Updates the frame-id references that might be outdated
-          (update-frame-id [frame-id objects id]
-            (let [obj (some-> (get objects id)
-                              (assoc :frame-id frame-id))]
-              (cond-> objects
-                (some? obj)
-                (assoc id obj)
+            ;; Updates the frame-id references that might be outdated.
+            ;; With board-relative geometry, `rebase` moves the stored
+            ;; geometry of a shape that changes board, so its absolute
+            ;; position stays the same.
+            (update-frame-id [frame-id rebase objects id]
+              (let [obj (some-> (get objects id)
+                                (rebase frame-id)
+                                (assoc :frame-id frame-id))]
+                (cond-> objects
+                  (some? obj)
+                  (assoc id obj)
 
-                ;; If we moving a frame, we DO NOT NEED update
-                ;; children because the children will point correctly
-                ;; to the frame what we are currently moving
-                (not (cfh/frame-shape? obj))
-                (as-> $$ (reduce (partial update-frame-id frame-id) $$ (:shapes obj))))))
+                  ;; If we moving a frame, we DO NOT NEED update
+                  ;; children because the children will point correctly
+                  ;; to the frame what we are currently moving
+                  (not (cfh/frame-shape? obj))
+                  (as-> $$ (reduce (partial update-frame-id frame-id rebase) $$ (:shapes obj))))))
 
-          (validate-shape [objects #_:clj-kondo/ignore shape-id]
-            #?(:clj (when-let [shape (get objects shape-id)]
-                      (validate-shape shape page-id)))
-            objects)
+            (validate-shape [objects #_:clj-kondo/ignore shape-id]
+              #?(:clj (when-let [shape (get objects shape-id)]
+                        (validate-shape shape page-id)))
+              objects)
 
-          (move-objects [objects]
-            (let [parent (get objects parent-id)]
-              ;; Do not proceed with the move if parent does not
-              ;; exists; this can happen on a race condition when an
-              ;; inflight move operations lands when parent is deleted
-              (if (and (seq shapes) (every? (partial is-valid-move? objects) shapes) parent)
-                (let [index    (or (some-> (d/index-of (:shapes parent) after-shape) inc) index)
-                      frame-id (if (cfh/frame-shape? parent)
-                                 (:id parent)
-                                 (:frame-id parent))]
-                  (as-> objects $
-                    ;; Add the new shapes to the parent object.
-                    (d/update-when $ parent-id #(add-to-parent % index shapes))
+            (make-rebase [objects frame-id]
+              (if relative?
+                (let [new-offset (cbr/stored-frame-offset objects frame-id)]
+                  (fn [shape new-frame-id]
+                    (let [old-frame-id (get shape :frame-id)]
+                      (if (= old-frame-id new-frame-id)
+                        shape
+                        (cbr/translate-by-offset
+                         shape
+                         (gpt/subtract (cbr/stored-frame-offset objects old-frame-id)
+                                       new-offset))))))
+                (fn [shape _] shape)))
 
-                    ;; Update each individual shape link to the new parent
-                    (reduce update-parent-id $ shapes)
+            (move-objects [objects]
+              (let [parent (get objects parent-id)]
+                ;; Do not proceed with the move if parent does not
+                ;; exists; this can happen on a race condition when an
+                ;; inflight move operations lands when parent is deleted
+                (if (and (seq shapes) (every? (partial is-valid-move? objects) shapes) parent)
+                  (let [index    (or (some-> (d/index-of (:shapes parent) after-shape) inc) index)
+                        frame-id (if (cfh/frame-shape? parent)
+                                   (:id parent)
+                                   (:frame-id parent))]
+                    (as-> objects $
+                      ;; Add the new shapes to the parent object.
+                      (d/update-when $ parent-id #(add-to-parent % index shapes))
 
-                    ;; Analyze the old parents and clear the old links
-                    ;; only if the new parent is different form old
-                    ;; parent.
-                    (reduce (partial remove-from-old-parent objects) $ shapes)
+                      ;; Update each individual shape link to the new parent
+                      (reduce update-parent-id $ shapes)
 
-                    ;; Ensure that all shapes of the new parent has a
-                    ;; correct link to the topside frame.
-                    (reduce (partial update-frame-id frame-id) $ shapes)
+                      ;; Analyze the old parents and clear the old links
+                      ;; only if the new parent is different form old
+                      ;; parent.
+                      (reduce (partial remove-from-old-parent objects) $ shapes)
 
-                    ;; Perform validation of the affected shapes
-                    (reduce validate-shape $ shapes)))
+                      ;; Ensure that all shapes of the new parent has a
+                      ;; correct link to the topside frame.
+                      (reduce (partial update-frame-id frame-id (make-rebase objects frame-id)) $ shapes)
 
-                objects)))]
+                      ;; Perform validation of the affected shapes
+                      (reduce validate-shape $ shapes)))
 
-    (if page-id
-      (d/update-in-when data [:pages-index page-id :objects] move-objects)
-      (d/update-in-when data [:components component-id :objects] move-objects))))
+                  objects)))]
+
+      (if page-id
+        (d/update-in-when data [:pages-index page-id :objects] move-objects)
+        (d/update-in-when data [:components component-id :objects] move-objects)))))
 
 (defmethod process-change :add-page
   [data {:keys [id name page]}]
