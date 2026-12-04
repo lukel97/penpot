@@ -24,60 +24,35 @@
 
 (def ^:const padding-percent 0.10)
 
+(defn- shape->bounds
+  "The rect that a shape takes in the index"
+  [shape]
+  (if (and ^boolean (cfh/text-shape? shape)
+           ^boolean (some? (:position-data shape))
+           ^boolean (d/not-empty? (:position-data shape)))
+    (gst/shape->bounds shape)
+    (grc/points->rect (:points shape))))
+
 (defn- index-shape
-  "A reducing function that ads a shape to the index"
-  [objects parents-index clip-index index shape]
-  (let [bounds
-        (cond
-          (and ^boolean (cfh/text-shape? shape)
-               ^boolean (some? (:position-data shape))
-               ^boolean (d/not-empty? (:position-data shape)))
-          (gst/shape->bounds shape)
+  "Adds a shape to the index, on the rect `bounds` it takes"
+  [index shape bounds]
+  (qdt/insert index
+              (dm/get-prop shape :id)
+              #js {:x (dm/get-prop bounds :x)
+                   :y (dm/get-prop bounds :y)
+                   :width (dm/get-prop bounds :width)
+                   :height (dm/get-prop bounds :height)}
+              shape))
 
-          :else
-          (grc/points->rect (:points shape)))
+(defn- root-shape?
+  [shape]
+  (= uuid/zero (dm/get-prop shape :parent-id)))
 
-        bound
-        #js {:x (dm/get-prop bounds :x)
-             :y (dm/get-prop bounds :y)
-             :width (dm/get-prop bounds :width)
-             :height (dm/get-prop bounds :height)}
-
-        shape-id
-        (dm/get-prop shape :id)
-
-        frame-id
-        (dm/get-prop shape :frame-id)
-
-        shape-type
-        (dm/get-prop shape :type)
-
-        parents
-        (get parents-index shape-id)
-
-        clip-parents
-        (get clip-index shape-id)
-
-        frame
-        (when (and (not= :frame shape-type)
-                   (not= frame-id uuid/zero))
-          (get objects frame-id))]
-
-    (qdt/insert index
-                shape-id
-                bound
-                (assoc shape
-                       :frame frame
-                       :clip-parents clip-parents
-                       :parents parents))))
-
-(defn- objects-bounds
-  "Calculates the bounds of the quadtree given a objects map."
-  [objects]
-  (-> objects
-      (dissoc uuid/zero)
-      vals
-      gsh/shapes->rect))
+(defn- root-bounds
+  "The rect that the root shapes among `shapes` take, or nil when there
+  are none"
+  [shapes]
+  (gsh/shapes->rect (filter root-shape? shapes)))
 
 (defn- add-padding-bounds
   "Adds a padding to the bounds defined as a percent in the constant `padding-percent`.
@@ -94,52 +69,57 @@
         (update :width + width-pad width-pad)
         (update :height + height-pad height-pad))))
 
+(defn- index-shapes
+  "Adds the `shapes` to the index, each on its rect in `shape-bounds`"
+  [index shapes shape-bounds]
+  (dotimes [i (count shapes)]
+    (index-shape index (nth shapes i) (nth shape-bounds i)))
+  index)
+
+;; The index keeps the objects it holds: a query looks up there the
+;; shapes that clip each hit. An entry holds its shape alone, so a change
+;; to a board reindexes the board, not the shapes below it.
 (defn- create-index
   [objects]
-  (let [parents-index (cfi/generate-child-all-parents-index objects)
-        clip-index    (cfi/create-clip-index objects parents-index)
-        root-shapes   (cfh/get-immediate-children objects uuid/zero)
-        bounds        (-> root-shapes gsh/shapes->rect add-padding-bounds)
-
-        index         (reduce-kv #(index-shape objects parents-index clip-index %1 %3)
-                                 (qdt/create (clj->js bounds))
-                                 (dissoc objects uuid/zero))]
-    {:index index :bounds bounds :parents-index parents-index :clip-index clip-index}))
+  (let [shapes       (-> objects (dissoc uuid/zero) vals vec)
+        shape-bounds (mapv shape->bounds shapes)
+        ;; The rect of the root shapes alone: children can overflow their
+        ;; boards, far at times, and a wider rect makes coarser leaves.
+        ;; The quadtree keeps a shape out of its rect on the leaves at its
+        ;; edge.
+        bounds       (-> shapes root-bounds add-padding-bounds)
+        index        (index-shapes (qdt/create (clj->js bounds)) shapes shape-bounds)]
+    {:index index :bounds bounds :objects objects}))
 
 (defn- update-index
-  [{index :index :as data} new-objects object-ids]
-  (let [changed-ids
-        (into #{}
-              (comp (remove #(= % uuid/zero))
-                    (mapcat #(into [%] (cfh/get-children-ids new-objects %))))
-              object-ids)
+  "Indexes again, in place, the shapes at `object-ids`. When a root shape
+  among them leaves the rect of the quadtree, creates the index again so
+  the tree keeps its balance."
+  [{index :index bounds :bounds :as data} new-objects object-ids]
+  (let [ids
+        (into [] (remove #(= % uuid/zero)) object-ids)
 
         shapes
-        (->> changed-ids
-             (map #(get new-objects %))
-             (filterv (comp not nil?)))
+        (into [] (keep #(get new-objects %)) ids)
 
-        parents-index
-        (cfi/generate-child-all-parents-index new-objects shapes)
+        shape-bounds
+        (mapv shape->bounds shapes)
 
-        clip-index
-        (cfi/create-clip-index new-objects parents-index)
+        changed-bounds
+        (root-bounds shapes)]
 
-        index
-        (reduce #(index-shape new-objects parents-index clip-index %1 %2)
-                (qdt/remove-all index changed-ids)
-                shapes)]
+    (if (or (nil? changed-bounds)
+            (grc/contains-rect? bounds changed-bounds))
+      ;; Everything that can fail runs before the quadtree changes: it is
+      ;; edited in place and must not stay half updated.
+      (do (qdt/remove-all index ids)
+          (index-shapes index shapes shape-bounds)
+          (assoc data :objects new-objects))
 
-    (assoc data :index index :parents-index parents-index :clip-index clip-index)))
-
-(defn update-index-single
-  [{index :index parents-index :parents-index clip-index :clip-index :as data} objects shape]
-  (let [index (qdt/remove-all index [(:id shape)])
-        index (index-shape objects parents-index clip-index index shape)]
-    (assoc data :index index)))
+      (create-index new-objects))))
 
 (defn- query-index
-  [{index :index} rect frame-id full-frame? include-frames? ignore-groups? clip-children? using-selrect?]
+  [{index :index objects :objects} rect frame-id full-frame? include-frames? ignore-groups? clip-children? using-selrect?]
   (let [result (-> (qdt/search index (clj->js rect))
                    (es6-iterator-seq))
 
@@ -234,8 +214,8 @@
             (gsh/overlaps? shape rect)))
 
         overlaps-parent?
-        (fn [clip-parents]
-          (->> clip-parents
+        (fn [shape]
+          (->> (cfi/get-clip-parents objects (dm/get-prop shape :id))
                ;; When clip-children? is false (e.g. deep/penetrate selection with
                ;; a modifier key held) we still must not reach into the clipped-away,
                ;; invisible area of an ancestor board with clip content enabled.
@@ -248,7 +228,7 @@
           (comp (map #(unchecked-get % "data"))
                 (filter match-criteria?)
                 (filter overlaps?)
-                (filter (comp overlaps-parent? :clip-parents))
+                (filter overlaps-parent?)
                 (keep :id))
           result)))
 
@@ -268,15 +248,8 @@
   (let [page-id (get old-page :id)]
     (update state page-id
             (fn [index]
-              (let [new-objects (:objects new-page)
-                    old-bounds  (:bounds index)
-                    new-bounds  (objects-bounds new-objects)]
-
-                ;; If the new bounds are contained within the old bounds
-                ;; we can update the index. Otherwise we need to
-                ;; re-create it.
-                (if (and (some? index)
-                         (grc/contains-rect? old-bounds new-bounds))
+              (let [new-objects (:objects new-page)]
+                (if (some? index)
                   (update-index index new-objects object-ids)
                   (create-index new-objects)))))))
 
