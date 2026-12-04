@@ -9,8 +9,10 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.exceptions :as ex]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.helpers :as cfh]
    [app.common.files.tokens :as cfo]
+   [app.common.geom.board-space :as gbs]
    [app.common.geom.point :as gpt]
    [app.common.geom.shapes :as gsh]
    [app.common.schema :as sm]
@@ -871,9 +873,12 @@
           (update-parent-id [objects id]
             (d/update-when objects id assoc :parent-id parent-id))
 
-          ;; Updates the frame-id references that might be outdated
-          (update-frame-id [frame-id objects id]
+          ;; Updates the frame-id references that might be outdated.
+          ;; In board-space data `rebase` also moves the shape from the
+          ;; space of its old board to the space of the new one.
+          (update-frame-id [rebase frame-id objects id]
             (let [obj (some-> (get objects id)
+                              (rebase frame-id)
                               (assoc :frame-id frame-id))]
               (cond-> objects
                 (some? obj)
@@ -883,7 +888,17 @@
                 ;; children because the children will point correctly
                 ;; to the frame what we are currently moving
                 (not (cfh/frame-shape? obj))
-                (as-> $$ (reduce (partial update-frame-id frame-id) $$ (:shapes obj))))))
+                (as-> $$ (reduce (partial update-frame-id rebase frame-id) $$ (:shapes obj))))))
+
+          ;; Keeps the page position of a shape whose board changes:
+          ;; the frame chains are read from the objects before the move.
+          (make-rebase [objects]
+            (if (cfbs/board-space-data? data)
+              (let [cache (volatile! {})]
+                (fn [shape frame-id]
+                  (let [mtx (cfbs/get-rebase-matrix objects (:frame-id shape) frame-id cache)]
+                    (gbs/transform-geometry shape mtx))))
+              (fn [shape _] shape)))
 
           (validate-shape [objects #_:clj-kondo/ignore shape-id]
             #?(:clj (when-let [shape (get objects shape-id)]
@@ -914,7 +929,7 @@
 
                     ;; Ensure that all shapes of the new parent has a
                     ;; correct link to the topside frame.
-                    (reduce (partial update-frame-id frame-id) $ shapes)
+                    (reduce (partial update-frame-id (make-rebase objects) frame-id) $ shapes)
 
                     ;; Perform validation of the affected shapes
                     (reduce validate-shape $ shapes)))
