@@ -200,6 +200,10 @@ pub struct Shape {
     pub bounds: OnceCell<math::Bounds>,
     pub extrect_cache: RefCell<Option<math::Rect>>,
     pub svg_transform: Option<Matrix>,
+    /// World matrix of the space the shape's geometry is stored in: the
+    /// space of its nearest board when the file uses board-space geometry
+    /// (see `State::set_board_space`). `None` is the page space.
+    pub board_matrix: Option<Matrix>,
     pub ignore_constraints: bool,
     deleted: bool,
     /// Fills from a cold-load batch, held until text content is uploaded and laid out.
@@ -307,6 +311,7 @@ impl Shape {
             bounds: OnceCell::new(),
             extrect_cache: RefCell::new(None),
             svg_transform: None,
+            board_matrix: None,
             ignore_constraints: false,
             deleted: false,
             deferred_batch_fills: None,
@@ -905,16 +910,11 @@ impl Shape {
             Point::new(self.selrect.x(), self.selrect.y() + self.selrect.height()),
         );
 
-        // Apply this transformation only when self.transform
-        // is not the identity matrix because if it is,
-        // the result of applying this transformations would be
-        // the same identity matrix.
-        if apply_transform && !self.transform.is_identity() {
-            let mut matrix = self.transform;
-            let center = self.center();
-            matrix.post_translate(center);
-            matrix.pre_translate(-center);
-            bounds.transform_mut(&matrix);
+        // Apply this transformation only when it is not the identity
+        // matrix because if it is, the result of applying this
+        // transformations would be the same identity matrix.
+        if apply_transform && self.has_world_transform() {
+            bounds.transform_mut(&self.centered_transform());
         }
 
         bounds
@@ -926,6 +926,15 @@ impl Shape {
 
     pub fn selrect(&self) -> math::Rect {
         self.selrect
+    }
+
+    /// The selrect on the page: the bounding box of the selrect under the
+    /// board matrix. Without one it is the selrect.
+    pub fn world_selrect(&self) -> math::Rect {
+        match &self.board_matrix {
+            None => self.selrect,
+            Some(matrix) => matrix.map_rect(self.selrect).0,
+        }
     }
 
     pub fn get_text_content(&self) -> &TextContent {
@@ -1177,7 +1186,7 @@ impl Shape {
     pub fn export_root_bounds(&self, tree: ShapesPoolRef, scale: f32) -> math::Rect {
         if matches!(self.shape_type, Type::Frame(_)) {
             let mut bounds = self.own_extrect_bounds();
-            if !self.transform.is_identity() {
+            if self.has_world_transform() {
                 bounds.transform_mut(&self.centered_transform());
             }
             bounds.to_rect()
@@ -1255,12 +1264,8 @@ impl Shape {
         // shape transform. Children extrects are already world-space: join them after it.
         let mut bounds = self.own_extrect_bounds();
 
-        if !self.transform.is_identity() {
-            let mut matrix = self.transform;
-            let center = self.center();
-            matrix.post_translate(center);
-            matrix.pre_translate(-center);
-            bounds.transform_mut(&matrix);
+        if self.has_world_transform() {
+            bounds.transform_mut(&self.centered_transform());
         }
 
         bounds = self.apply_children_bounds(bounds, shapes_pool, scale);
@@ -1277,13 +1282,96 @@ impl Shape {
         self.selrect.center()
     }
 
-    // TODO: This can be used in more places
-    pub fn centered_transform(&self) -> Matrix {
+    /// The shape transform about its centre, in the space its geometry
+    /// is stored in.
+    pub fn local_centered_transform(&self) -> Matrix {
         let center = self.center();
         let mut matrix = self.transform;
         matrix.post_translate(center);
         matrix.pre_translate(-center);
         matrix
+    }
+
+    /// The matrix that takes the stored geometry to the page: the shape
+    /// transform about its centre, then the board matrix.
+    // TODO: This can be used in more places
+    pub fn centered_transform(&self) -> Matrix {
+        let mut matrix = self.local_centered_transform();
+        if let Some(board_matrix) = &self.board_matrix {
+            matrix.post_concat(board_matrix);
+        }
+        matrix
+    }
+
+    /// True when the stored geometry differs from the page geometry.
+    pub fn has_world_transform(&self) -> bool {
+        !self.transform.is_identity() || self.board_matrix.is_some()
+    }
+
+    pub fn set_board_matrix(&mut self, matrix: Option<Matrix>) {
+        let matrix = matrix.filter(|m| !m.is_identity());
+        if self.board_matrix != matrix {
+            self.board_matrix = matrix;
+            self.invalidate_bounds();
+            self.invalidate_extrect();
+        }
+    }
+
+    /// Space matrix of a board with `selrect` and `transform`: `[T | o]`,
+    /// with `o` the corner the board's (0, 0) lands on.
+    pub fn space_matrix_for(selrect: &math::Rect, transform: &Matrix) -> Matrix {
+        let center = selrect.center();
+        let half = transform.map_vector((selrect.width() / 2.0, selrect.height() / 2.0));
+        Matrix::new_all(
+            transform.scale_x(),
+            transform.skew_x(),
+            center.x - half.x,
+            transform.skew_y(),
+            transform.scale_y(),
+            center.y - half.y,
+            0.0,
+            0.0,
+            1.0,
+        )
+    }
+
+    pub fn space_matrix(&self) -> Matrix {
+        Self::space_matrix_for(&self.selrect, &self.transform)
+    }
+
+    /// World matrix of the space the children of this shape are stored
+    /// in: a board opens its own space, other shapes pass theirs on.
+    pub fn children_space(&self) -> Option<Matrix> {
+        if self.id.is_nil() {
+            return None;
+        }
+        match self.shape_type {
+            Type::Frame(_) => {
+                let mut matrix = self.space_matrix();
+                if let Some(board_matrix) = &self.board_matrix {
+                    matrix.post_concat(board_matrix);
+                }
+                Some(matrix).filter(|m| !m.is_identity())
+            }
+            _ => self.board_matrix,
+        }
+    }
+
+    /// Applies a page-space `transform` to the shape. A shape in a board
+    /// moves its board matrix for a translation, and applies the
+    /// transform in its own space otherwise.
+    pub fn apply_world_transform(&mut self, transform: &Matrix) {
+        match self.board_matrix {
+            None => self.apply_transform(transform),
+            Some(board_matrix) if math::is_move_only_matrix(transform) => {
+                self.set_board_matrix(Some(Matrix::concat(transform, &board_matrix)));
+            }
+            Some(board_matrix) => {
+                let inverse = board_matrix.invert().unwrap_or_default();
+                let local = Matrix::concat(&inverse, &Matrix::concat(transform, &board_matrix));
+                self.apply_transform(&local);
+            }
+        }
     }
 
     pub fn clip(&self) -> bool {
@@ -1793,7 +1881,7 @@ impl Shape {
     ) -> Self {
         let mut shape: Cow<Shape> = Cow::Borrowed(self);
         if let Some(transform) = transform {
-            shape.to_mut().apply_transform(transform);
+            shape.to_mut().apply_world_transform(transform);
         }
         if let Some(structure) = structure {
             shape.to_mut().apply_structure(structure);

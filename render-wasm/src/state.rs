@@ -1,5 +1,5 @@
-use skia_safe::{self as skia, textlayout::FontCollection, Path, Point};
-use std::collections::HashMap;
+use skia_safe::{self as skia, textlayout::FontCollection, Matrix, Path, Point};
+use std::collections::{HashMap, HashSet};
 
 mod shapes_pool;
 mod text_editor;
@@ -12,7 +12,7 @@ pub use ui::UIState;
 use crate::error::{Error, Result};
 use crate::render::raster::RasterFormat;
 use crate::render::FrameType;
-use crate::shapes::{grid_layout::grid_cell_data, FontFamily, Shape};
+use crate::shapes::{grid_layout::grid_cell_data, FontFamily, Shape, Type};
 use crate::uuid::Uuid;
 use crate::{get_render_state, get_resources, has_render_state, tiles};
 
@@ -28,6 +28,9 @@ pub(crate) struct State {
     pub saved_shapes: Option<ShapesPool>,
     /// True while the first bulk load of shapes is in progress.
     pub loading: bool,
+    /// True when shapes store their geometry in the space of their
+    /// nearest board, so each one draws through its board matrix.
+    pub board_space: bool,
     /// Progressive multi-page PDF export (begin / add-page / finish).
     pub pdf_export: Option<crate::render::pdf::PdfExportSession>,
 }
@@ -40,6 +43,7 @@ impl State {
             shapes: ShapesPool::new(),
             saved_shapes: None,
             loading: false,
+            board_space: false,
             pdf_export: None,
         }
     }
@@ -316,6 +320,7 @@ impl State {
         }
 
         shape.set_parent(id);
+        let current_id = shape.id;
 
         // Note: We don't call parent.add_child() here because we are
         // asuming the parent is updating its children list via set_children() calls.
@@ -324,6 +329,106 @@ impl State {
         // Invalidate parent's extrect so it gets recalculated to include the new child
         if let Some(parent) = self.shapes.get_mut(&id) {
             parent.invalidate_extrect();
+        }
+
+        // The subtree now lives in the space of its new parent
+        if self.board_space && !self.loading {
+            for id in self.subtree_ids(&current_id) {
+                self.touch_shape(id);
+            }
+            self.refresh_board_matrices_from(&current_id);
+        }
+    }
+
+    /// Turns board-space geometry on or off. Turning it on computes the
+    /// board matrix of every shape, so call it once the shapes are loaded.
+    pub fn set_board_space(&mut self, enabled: bool) {
+        self.board_space = enabled;
+        if enabled {
+            self.refresh_board_matrices(&Uuid::nil(), None);
+        } else {
+            for shape in self.shapes.iter_mut() {
+                shape.set_board_matrix(None);
+            }
+        }
+    }
+
+    /// `id` and all its descendants.
+    fn subtree_ids(&self, id: &Uuid) -> Vec<Uuid> {
+        let mut result = Vec::new();
+        let mut seen = HashSet::new();
+        let mut pending = vec![*id];
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            result.push(id);
+            if let Some(shape) = self.shapes.get_raw(&id) {
+                pending.extend(shape.children.iter().copied());
+            }
+        }
+        result
+    }
+
+    /// Sets the board matrix of `id` and its descendants, starting from
+    /// the space its parent gives its children.
+    pub fn refresh_board_matrices_from(&mut self, id: &Uuid) {
+        let space = self
+            .shapes
+            .get_raw(id)
+            .and_then(|shape| shape.parent_id)
+            .and_then(|parent_id| self.shapes.get_raw(&parent_id))
+            .and_then(|parent| parent.children_space());
+        self.refresh_board_matrices(id, space);
+    }
+
+    fn refresh_board_matrices(&mut self, id: &Uuid, space: Option<Matrix>) {
+        let mut seen = HashSet::new();
+        let mut pending = vec![(*id, space)];
+        while let Some((id, space)) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(shape) = self.shapes.get_mut(&id) else {
+                continue;
+            };
+            if !id.is_nil() {
+                shape.set_board_matrix(space);
+            }
+            let children_space = shape.children_space();
+            pending.extend(shape.children.iter().map(|child| (*child, children_space)));
+        }
+    }
+
+    /// Called before the selrect or transform of the current shape
+    /// changes. When it is a board with contents and `next_space`, its
+    /// space after the change, differs from the current one, touches the
+    /// contents while they are still in place and returns true: the
+    /// caller then calls `refresh_current_board_contents` after the
+    /// change.
+    pub fn touch_board_contents(&mut self, next_space: impl Fn(&Shape) -> Matrix) -> bool {
+        if !self.board_space || self.loading {
+            return false;
+        }
+        let Some(shape) = self.current_shape() else {
+            return false;
+        };
+        if !matches!(shape.shape_type, Type::Frame(_))
+            || shape.children.is_empty()
+            || next_space(shape) == shape.space_matrix()
+        {
+            return false;
+        }
+        let id = shape.id;
+        for descendant in self.subtree_ids(&id).into_iter().skip(1) {
+            self.touch_shape(descendant);
+        }
+        true
+    }
+
+    pub fn refresh_current_board_contents(&mut self) {
+        if let Some(id) = self.current_id {
+            self.refresh_board_matrices_from(&id);
         }
     }
 
@@ -430,5 +535,223 @@ impl State {
             .get(&id)
             .map(|shape| shape.extrect(&self.shapes, 1.0));
         get_render_state().mark_touched_with_prev(id, prev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Rect;
+    use crate::shapes::Frame;
+
+    const TOLERANCE: f32 = 1e-3;
+
+    fn rect_close(a: Rect, b: Rect) -> bool {
+        (a.left - b.left).abs() < TOLERANCE
+            && (a.top - b.top).abs() < TOLERANCE
+            && (a.right - b.right).abs() < TOLERANCE
+            && (a.bottom - b.bottom).abs() < TOLERANCE
+    }
+
+    fn add_shape(
+        state: &mut State,
+        id: Uuid,
+        parent: Uuid,
+        board: bool,
+        xywh: (f32, f32, f32, f32),
+    ) {
+        let (x, y, w, h) = xywh;
+        let shape = state.shapes.add_shape(id);
+        if board {
+            shape.set_shape_type(Type::Frame(Frame::default()));
+        }
+        shape.set_selrect(x, y, x + w, y + h);
+        shape.set_parent(parent);
+        state.shapes.get_mut(&parent).expect("parent").add_child(id);
+    }
+
+    /// The root, a board at (100, 50) holding a rect at local (10, 20) and
+    /// a nested board at local (40, 0) holding a rect at local (1, 2).
+    fn nested_state() -> (State, [Uuid; 4]) {
+        let mut state = State::new();
+        state.init_shapes_pool(5);
+        let ids = [
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
+        let [board, rect, nested, inner] = ids;
+        state
+            .shapes
+            .add_shape(Uuid::nil())
+            .set_shape_type(Type::Frame(Frame::default()));
+        add_shape(
+            &mut state,
+            board,
+            Uuid::nil(),
+            true,
+            (100.0, 50.0, 200.0, 100.0),
+        );
+        add_shape(&mut state, rect, board, false, (10.0, 20.0, 30.0, 40.0));
+        add_shape(&mut state, nested, board, true, (40.0, 0.0, 50.0, 50.0));
+        add_shape(&mut state, inner, nested, false, (1.0, 2.0, 3.0, 4.0));
+        (state, ids)
+    }
+
+    fn world(state: &State, id: &Uuid) -> Rect {
+        state.shapes.get(id).expect("shape").bounds().to_rect()
+    }
+
+    #[test]
+    fn without_board_space_geometry_is_on_the_page() {
+        let (state, [_, rect, _, _]) = nested_state();
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(10.0, 20.0, 30.0, 40.0)
+        ));
+    }
+
+    #[test]
+    fn board_space_composes_nested_boards() {
+        let (mut state, [board, rect, nested, inner]) = nested_state();
+        state.set_board_space(true);
+        assert!(rect_close(
+            world(&state, &board),
+            Rect::from_xywh(100.0, 50.0, 200.0, 100.0)
+        ));
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(110.0, 70.0, 30.0, 40.0)
+        ));
+        assert!(rect_close(
+            world(&state, &nested),
+            Rect::from_xywh(140.0, 50.0, 50.0, 50.0)
+        ));
+        assert!(rect_close(
+            world(&state, &inner),
+            Rect::from_xywh(141.0, 52.0, 3.0, 4.0)
+        ));
+        let extrect = state
+            .shapes
+            .get(&inner)
+            .expect("inner")
+            .extrect(&state.shapes, 1.0);
+        assert!(rect_close(extrect, Rect::from_xywh(141.0, 52.0, 3.0, 4.0)));
+    }
+
+    #[test]
+    fn a_rotated_board_rotates_its_contents() {
+        // Board (100, 100, 200, 100) rotated 90° about its centre: local
+        // (10, 10, 20, 20) lands on x in [220, 240], y in [60, 80].
+        let mut state = State::new();
+        state.init_shapes_pool(3);
+        let board = Uuid::new_v4();
+        let rect = Uuid::new_v4();
+        state
+            .shapes
+            .add_shape(Uuid::nil())
+            .set_shape_type(Type::Frame(Frame::default()));
+        add_shape(
+            &mut state,
+            board,
+            Uuid::nil(),
+            true,
+            (100.0, 100.0, 200.0, 100.0),
+        );
+        state
+            .shapes
+            .get_mut(&board)
+            .expect("board")
+            .set_transform(0.0, 1.0, -1.0, 0.0, 0.0, 0.0);
+        add_shape(&mut state, rect, board, false, (10.0, 10.0, 20.0, 20.0));
+        state.set_board_space(true);
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_ltrb(220.0, 60.0, 240.0, 80.0)
+        ));
+    }
+
+    #[test]
+    fn moving_a_board_moves_its_contents() {
+        let (mut state, [board, rect, _, inner]) = nested_state();
+        state.set_board_space(true);
+        state.use_shape(board);
+        let next = Rect::from_xywh(150.0, 50.0, 200.0, 100.0);
+        assert!(
+            state.touch_board_contents(|shape| Shape::space_matrix_for(&next, &shape.transform))
+        );
+        state.current_shape_mut().expect("board").set_selrect(
+            next.left,
+            next.top,
+            next.right,
+            next.bottom,
+        );
+        state.refresh_current_board_contents();
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(160.0, 70.0, 30.0, 40.0)
+        ));
+        assert!(rect_close(
+            world(&state, &inner),
+            Rect::from_xywh(191.0, 52.0, 3.0, 4.0)
+        ));
+    }
+
+    #[test]
+    fn growing_a_board_from_its_far_corner_keeps_its_contents() {
+        let (mut state, [board, _, _, _]) = nested_state();
+        state.set_board_space(true);
+        state.use_shape(board);
+        let next = Rect::from_xywh(100.0, 50.0, 300.0, 150.0);
+        assert!(
+            !state.touch_board_contents(|shape| Shape::space_matrix_for(&next, &shape.transform))
+        );
+    }
+
+    #[test]
+    fn reparenting_moves_a_shape_to_the_space_of_its_new_board() {
+        let (mut state, [_, rect, nested, _]) = nested_state();
+        state.set_board_space(true);
+        state.use_shape(rect);
+        state.set_parent_for_current_shape(nested);
+        // Its stored geometry is now read in the nested board's space.
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(150.0, 70.0, 30.0, 40.0)
+        ));
+    }
+
+    #[test]
+    fn a_move_modifier_moves_the_board_matrix_only() {
+        let (mut state, [_, rect, _, _]) = nested_state();
+        state.set_board_space(true);
+        let shape = state.shapes.get(&rect).expect("rect").clone();
+        let moved = shape.transformed(Some(&Matrix::translate((5.0, 0.0))), None);
+        assert_eq!(moved.selrect, shape.selrect);
+        assert!(rect_close(
+            moved.bounds().to_rect(),
+            Rect::from_xywh(115.0, 70.0, 30.0, 40.0)
+        ));
+    }
+
+    #[test]
+    fn a_scale_modifier_applies_in_the_board_space() {
+        let (mut state, [_, rect, _, _]) = nested_state();
+        state.set_board_space(true);
+        let shape = state.shapes.get(&rect).expect("rect").clone();
+        // Scale by 2 about the rect's page corner (110, 70).
+        let mut scale = Matrix::scale((2.0, 2.0));
+        scale.pre_translate((-110.0, -70.0));
+        scale.post_translate((110.0, 70.0));
+        let scaled = shape.transformed(Some(&scale), None);
+        assert!(rect_close(
+            scaled.bounds().to_rect(),
+            Rect::from_xywh(110.0, 70.0, 60.0, 80.0)
+        ));
+        assert!(rect_close(
+            scaled.selrect,
+            Rect::from_xywh(10.0, 20.0, 60.0, 80.0)
+        ));
     }
 }
