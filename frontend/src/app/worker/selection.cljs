@@ -10,6 +10,7 @@
    [app.common.data.macros :as dm]
    [app.common.files.helpers :as cfh]
    [app.common.files.indices :as cfi]
+   [app.common.geom.board-space :as gbs]
    [app.common.geom.point :as gpt]
    [app.common.geom.rect :as grc]
    [app.common.geom.shapes :as gsh]
@@ -24,52 +25,114 @@
 
 (def ^:const padding-percent 0.10)
 
+(defn- shape-bounds
+  [shape]
+  (if (and ^boolean (cfh/text-shape? shape)
+           ^boolean (some? (:position-data shape))
+           ^boolean (d/not-empty? (:position-data shape)))
+    (gst/shape->bounds shape)
+    (grc/points->rect (:points shape))))
+
+;; For a page-space shape the index keeps the shape with its `:frame`,
+;; `:clip-parents` and `:parents`. For a board-space shape it keeps a
+;; `BoardSpaceEntry`: the shape as stored, whose `:hidden`, `:frame-id`
+;; and `:type` are those of its page form, and the page data a query
+;; reads, made on the first deref. A query derefs only the shapes its
+;; filters keep, so most shapes are never converted. No query reads
+;; `:frame` or `:parents`, so entries leave them out.
+
+(deftype BoardSpaceEntry [shape clip-parents page-data ^:mutable page]
+  IDeref
+  (-deref [_]
+    (when (nil? page)
+      (set! page (page-data shape clip-parents)))
+    page))
+
+(defn- entry-shape
+  "The shape of index `entry`: its attrs are the page ones, but its
+  geometry may be in board space."
+  [entry]
+  (if (instance? BoardSpaceEntry entry)
+    (.-shape ^BoardSpaceEntry entry)
+    entry))
+
+(defn- entry-page-data
+  "The shape of index `entry` with its page geometry, and the page
+  geometry of its clip parents in `:clip-parents`."
+  [entry]
+  (if (instance? BoardSpaceEntry entry)
+    (deref entry)
+    entry))
+
+(defn- page-data-reader
+  "A function from a board-space shape and its clip parents to the data
+  a query reads (see `entry-page-data`). `world` gives the world matrix
+  of a frame id. It converts each clip parent once, since the shapes of
+  a board share it."
+  [world]
+  (let [to-page    #(gbs/transform-geometry % (world (dm/get-prop % :frame-id)))
+        clip-pages (js/Map.)
+        clip-page  (fn [shape]
+                     (let [key (str (dm/get-prop shape :id))]
+                       (or (.get clip-pages key)
+                           (let [page (to-page shape)]
+                             (.set clip-pages key page)
+                             page))))]
+    (fn [shape clip-parents]
+      (assoc (to-page shape) :clip-parents (mapv clip-page clip-parents)))))
+
 (defn- index-shape
-  "A reducing function that ads a shape to the index"
-  [objects parents-index clip-index index shape]
-  (let [bounds
-        (cond
-          (and ^boolean (cfh/text-shape? shape)
-               ^boolean (some? (:position-data shape))
-               ^boolean (d/not-empty? (:position-data shape)))
-          (gst/shape->bounds shape)
-
-          :else
-          (grc/points->rect (:points shape)))
-
-        bound
-        #js {:x (dm/get-prop bounds :x)
-             :y (dm/get-prop bounds :y)
-             :width (dm/get-prop bounds :width)
-             :height (dm/get-prop bounds :height)}
-
-        shape-id
+  "A reducing function that adds a shape to the index. With board-space
+  `objects`, `world` gives the world matrix of a frame id (see
+  `cfbs/world-matrices`) and `page-data` is a `page-data-reader` of
+  it; both are nil for page-space objects."
+  [objects world page-data parents-index clip-index index shape]
+  (let [shape-id
         (dm/get-prop shape :id)
 
         frame-id
         (dm/get-prop shape :frame-id)
 
-        shape-type
-        (dm/get-prop shape :type)
-
-        parents
-        (get parents-index shape-id)
-
         clip-parents
         (get clip-index shape-id)
 
-        frame
-        (when (and (not= :frame shape-type)
-                   (not= frame-id uuid/zero))
-          (get objects frame-id))]
+        mtx
+        (when (some? world)
+          (world frame-id))
+
+        ;; A space that is a translation moves the bounds
+        moved?
+        (and (some? mtx) (gbs/translation-only? mtx))
+
+        bounds
+        (cond-> (shape-bounds shape)
+          (and (some? mtx) (not moved?))
+          (gbs/transform-rect mtx))
+
+        dx
+        (if moved? (dm/get-prop mtx :e) 0)
+
+        dy
+        (if moved? (dm/get-prop mtx :f) 0)
+
+        bound
+        #js {:x (+ (dm/get-prop bounds :x) dx)
+             :y (+ (dm/get-prop bounds :y) dy)
+             :width (dm/get-prop bounds :width)
+             :height (dm/get-prop bounds :height)}]
 
     (qdt/insert index
                 shape-id
                 bound
-                (assoc shape
-                       :frame frame
-                       :clip-parents clip-parents
-                       :parents parents))))
+                (if (some? page-data)
+                  (BoardSpaceEntry. shape clip-parents page-data nil)
+                  (let [frame (when (and (not= :frame (dm/get-prop shape :type))
+                                         (not= frame-id uuid/zero))
+                                (get objects frame-id))]
+                    (assoc shape
+                           :frame frame
+                           :clip-parents clip-parents
+                           :parents (get parents-index shape-id)))))))
 
 (defn- objects-bounds
   "Calculates the bounds of the quadtree given a objects map."
@@ -94,20 +157,26 @@
         (update :width + width-pad width-pad)
         (update :height + height-pad height-pad))))
 
-(defn- create-index
+(defn- root-bounds
+  "Bounds of the shapes on the root of `objects`, which are in page space
+  in board space too."
   [objects]
+  (gsh/shapes->rect (cfh/get-immediate-children objects uuid/zero)))
+
+(defn- create-index
+  [objects world]
   (let [parents-index (cfi/generate-child-all-parents-index objects)
         clip-index    (cfi/create-clip-index objects parents-index)
-        root-shapes   (cfh/get-immediate-children objects uuid/zero)
-        bounds        (-> root-shapes gsh/shapes->rect add-padding-bounds)
+        bounds        (-> objects root-bounds add-padding-bounds)
 
-        index         (reduce-kv #(index-shape objects parents-index clip-index %1 %3)
+        page-data     (some-> world page-data-reader)
+        index         (reduce-kv #(index-shape objects world page-data parents-index clip-index %1 %3)
                                  (qdt/create (clj->js bounds))
                                  (dissoc objects uuid/zero))]
     {:index index :bounds bounds :parents-index parents-index :clip-index clip-index}))
 
 (defn- update-index
-  [{index :index :as data} new-objects object-ids]
+  [{index :index :as data} new-objects world object-ids]
   (let [changed-ids
         (into #{}
               (comp (remove #(= % uuid/zero))
@@ -125,8 +194,11 @@
         clip-index
         (cfi/create-clip-index new-objects parents-index)
 
+        page-data
+        (some-> world page-data-reader)
+
         index
-        (reduce #(index-shape new-objects parents-index clip-index %1 %2)
+        (reduce #(index-shape new-objects world page-data parents-index clip-index %1 %2)
                 (qdt/remove-all index changed-ids)
                 shapes)]
 
@@ -135,7 +207,7 @@
 (defn update-index-single
   [{index :index parents-index :parents-index clip-index :clip-index :as data} objects shape]
   (let [index (qdt/remove-all index [(:id shape)])
-        index (index-shape objects parents-index clip-index index shape)]
+        index (index-shape objects nil nil parents-index clip-index index shape)]
     (assoc data :index index)))
 
 (defn- query-index
@@ -143,7 +215,8 @@
   (let [result (-> (qdt/search index (clj->js rect))
                    (es6-iterator-seq))
 
-        ;; Check if the shape matches the filter criteria
+        ;; Check if the shape matches the filter criteria. They read no
+        ;; geometry, so a board-space entry needs no conversion for them.
         match-criteria?
         (fn [shape]
           (and (not (:hidden shape))
@@ -151,17 +224,19 @@
                (case (:type shape)
                  :frame   include-frames?
                  (:bool :group) (not ignore-groups?)
-                 true)
+                 true)))
 
-               ;; This condition controls when to check for overlapping. Otherwise the
-               ;; shape needs to be fully contained.
-               (or (not full-frame?)
-                   (and (not ignore-groups?) (contains? shape :component-id))
-                   (and (not ignore-groups?) (not (cfh/root-frame? shape)))
-                   (and (d/not-empty? (:shapes shape))
-                        (gsh/rect-contains-shape? rect shape))
-                   (and (empty? (:shapes shape))
-                        (gsh/overlaps? shape rect)))))
+        ;; This condition controls when to check for overlapping. Otherwise the
+        ;; shape needs to be fully contained.
+        match-area?
+        (fn [shape]
+          (or (not full-frame?)
+              (and (not ignore-groups?) (contains? shape :component-id))
+              (and (not ignore-groups?) (not (cfh/root-frame? shape)))
+              (and (d/not-empty? (:shapes shape))
+                   (gsh/rect-contains-shape? rect shape))
+              (and (empty? (:shapes shape))
+                   (gsh/overlaps? shape rect))))
 
         overlaps-outer-shape?
         (fn [shape]
@@ -246,7 +321,9 @@
     ;; Shapes after filters of overlapping and criteria
     (into (d/ordered-set)
           (comp (map #(unchecked-get % "data"))
-                (filter match-criteria?)
+                (filter (comp match-criteria? entry-shape))
+                (map entry-page-data)
+                (filter match-area?)
                 (filter overlaps?)
                 (filter (comp overlaps-parent? :clip-parents))
                 (keep :id))
@@ -259,7 +336,13 @@
 (defn add-page
   "Add a page index to the state"
   [state {:keys [id objects] :as page}]
-  (assoc state id (create-index objects)))
+  (assoc state id (create-index objects nil)))
+
+(defn add-board-space-page
+  "Adds the index of a page whose objects are in board space. `world`
+  gives the world matrix of a frame id (see `cfbs/world-matrices`)."
+  [state {:keys [id objects]} world]
+  (assoc state id (create-index objects world)))
 
 (defn update-page
   "Update page index on the state. `object-ids` are the objects that
@@ -277,8 +360,26 @@
                 ;; re-create it.
                 (if (and (some? index)
                          (grc/contains-rect? old-bounds new-bounds))
-                  (update-index index new-objects object-ids)
-                  (create-index new-objects)))))))
+                  (update-index index new-objects nil object-ids)
+                  (create-index new-objects nil)))))))
+
+(defn update-board-space-page
+  "Updates the index of a page whose objects are in board space.
+  `object-ids` are the shapes whose page geometry may have changed (see
+  `cfbs/page-changed-ids`), and `world` gives the world matrix of a
+  frame id in `new-page`.
+
+  The index is made again when the root shapes leave its bounds. Unlike
+  in page space, nested shapes are not scanned for that: a shape out of
+  the bounds is still found, in a less balanced tree."
+  [state new-page world object-ids]
+  (update state (:id new-page)
+          (fn [index]
+            (let [new-objects (:objects new-page)]
+              (if (and (some? index)
+                       (grc/contains-rect? (:bounds index) (root-bounds new-objects)))
+                (update-index index new-objects world object-ids)
+                (create-index new-objects world))))))
 
 (defn query
   [index {:keys [page-id rect frame-id full-frame? include-frames? ignore-groups? clip-children? using-selrect?]

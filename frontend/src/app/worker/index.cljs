@@ -8,11 +8,14 @@
   "Page index management within the worker."
   (:require
    [app.common.data.macros :as dm]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.changes :as ch]
+   [app.common.geom.board-space :as gbs]
    [app.common.geom.rect :as grc]
    [app.common.logging :as log]
    [app.common.time :as ct]
    [app.common.transit :as t]
+   [app.common.uuid :as uuid]
    [app.worker.impl :as impl]
    [app.worker.selection :as selection]
    [app.worker.snap :as snap]
@@ -54,19 +57,66 @@
     (do (log/wrn :hint "change type unknown to the worker index, skipped" :type type)
         false)))
 
+(def ^:private no-matrix
+  "Stands for a nil answer in the table of `world-lookup`."
+  #js {})
+
+(def ^:private max-depth
+  "Frame chains deeper than this are broken data, as
+  `cfbs/world-matrices` reads them."
+  256)
+
+(defn world-lookup
+  "A function from a frame id to the world matrix of its space in
+  board-space `objects`, nil for the identity, as `cfbs/world-matrices`
+  gives it. It keeps its answers by the id instance asked for, with no
+  string key: the shapes of a page decoded from transit share their id
+  instances, so an index that asks once per shape finds most answers by
+  identity. It serves one version of `objects`. On a broken frame chain
+  deeper than `max-depth`, this and `cfbs/world-matrices` both cut the
+  product short; their answers may then depend on the order of the
+  questions and, for this function, on the id instances asked."
+  [objects]
+  (let [answers (js/Map.)]
+    (letfn [(world [frame-id depth]
+              (when-not (or (nil? frame-id) (> depth max-depth))
+                (let [found (.get answers frame-id)]
+                  (if (some? found)
+                    (when-not (identical? found no-matrix) found)
+                    (let [frame  (when-not (= frame-id uuid/zero)
+                                   (get objects frame-id))
+                          result (when (gbs/board? frame)
+                                   (let [parent (dm/get-prop frame :frame-id)]
+                                     (gbs/multiply (when-not (= parent frame-id)
+                                                     (world parent (inc depth)))
+                                                   (gbs/space-matrix frame))))]
+                      (.set answers frame-id (if (nil? result) no-matrix result))
+                      result)))))]
+      (fn [frame-id]
+        (world frame-id 0)))))
+
 (defn- changed-object?
   [old-object new-object]
   (and (not (identical? old-object new-object))
        (not= old-object new-object)))
 
 (defmethod impl/handler :index/initialize
-  [{:keys [page] :as message}]
+  [{:keys [page board-space?] :as message}]
   (let [tpoint (ct/tpoint-ms)
         page   (trim/trim-page page)]
     (try
+      ;; The replay of `:mov-objects` rebases moved shapes in board space
+      (swap! state update :options assoc :board-space (true? board-space?))
       (swap! state update :pages-index assoc (:id page) page)
-      (swap! state update ::selection selection/add-page page)
-      (swap! state update ::snap snap/add-page page)
+      (if (true? board-space?)
+        ;; The indexes read board-space shapes through the world matrices
+        ;; of their frames: the page is not converted
+        (let [world (world-lookup (:objects page))]
+          (swap! state update ::selection selection/add-board-space-page page world)
+          (swap! state update ::snap snap/add-board-space-page page world))
+        (do
+          (swap! state update ::selection selection/add-page page)
+          (swap! state update ::snap snap/add-page page)))
 
       (finally
         (let [elapsed (tpoint)]
@@ -82,6 +132,31 @@
   (t/clear-uuid-cache)
   (log/dbg :hint "page index dropped" :id page-id ::log/sync? true)
   nil)
+
+(defn- update-indexes
+  "`state` with the indexes of the page updated from `old-page` to
+  `new-page`, where the shapes of `ids` changed."
+  [state old-page new-page ids guides?]
+  (if (cfbs/board-space-data? state)
+    ;; A moved board moves its contents on the page
+    (let [old-objects (:objects old-page)
+          new-objects (:objects new-page)
+          ids         (cfbs/page-changed-ids old-objects new-objects ids)
+          old-world   (world-lookup old-objects)
+          new-world   (world-lookup new-objects)]
+      (cond-> state
+        (or (seq ids) guides?)
+        (update ::snap snap/update-board-space-page old-page new-page old-world new-world ids)
+
+        (seq ids)
+        (update ::selection selection/update-board-space-page new-page new-world ids)))
+
+    (cond-> state
+      (or (seq ids) guides?)
+      (update ::snap snap/update-page old-page new-page ids)
+
+      (seq ids)
+      (update ::selection selection/update-page old-page new-page ids))))
 
 (defmethod impl/handler :index/update
   [{:keys [page-id changes] :as message}]
@@ -106,12 +181,9 @@
                                     (filter #(changed-object? (get old-objects %) (get new-objects %)))
                                     ids)
                   guides?     (not (identical? (:guides old-page) (:guides new-page)))]
-              (swap! state #(cond-> (assoc-in % [:pages-index page-id] new-page)
-                              (or (seq ids) guides?)
-                              (update ::snap snap/update-page old-page new-page ids)
-
-                              (seq ids)
-                              (update ::selection selection/update-page old-page new-page ids))))))
+              (swap! state #(-> %
+                                (assoc-in [:pages-index page-id] new-page)
+                                (update-indexes old-page new-page ids guides?))))))
 
         ;; A later `:index/initialize` sends the whole page again
         (log/dbg :hint "page not indexed, skipping update" :id page-id ::log/sync? true))

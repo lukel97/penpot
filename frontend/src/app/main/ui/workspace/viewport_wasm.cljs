@@ -9,6 +9,7 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.helpers :as cfh]
    [app.common.geom.shapes :as gsh]
    [app.common.render-wasm.api.select :as wselect]
@@ -17,6 +18,7 @@
    [app.common.types.shape :as cts]
    [app.common.types.shape.layout :as ctl]
    [app.main.data.event :as ev]
+   [app.main.data.helpers :as dsh]
    [app.main.data.modal :as modal]
    [app.main.data.workspace :as dw]
    [app.main.data.workspace.transforms :as dwt]
@@ -163,6 +165,10 @@
                      :object-fit "cover"
                      :pointer-events "none"
                      :clip-path clip-path}}])))
+
+(defn- board-space-data?
+  []
+  (cfbs/board-space-data? (dsh/lookup-file-data @st/state)))
 
 (mf/defc viewport*
   [{:keys [selected wglobal layout file page palete-size]}]
@@ -556,6 +562,7 @@
             ;; is set.
             (wasm.api/initialize-viewport base-objects zoom vbox
                                           :background background
+                                          :board-space? (board-space-data?)
                                           :on-shapes-ready
                                           (fn []
                                             ;; The target page's shapes are now loaded; arm
@@ -566,7 +573,9 @@
             (reset! initialized? true))
 
           (when (and (some? vern) (not= vern (mf/ref-val last-vern-ref)))
-            (wasm.api/initialize-viewport base-objects zoom vbox :background background)
+            (wasm.api/initialize-viewport base-objects zoom vbox
+                                          :background background
+                                          :board-space? (board-space-data?))
             (mf/set-ref-val! last-vern-ref vern)))))
 
     (mf/with-effect [focus]

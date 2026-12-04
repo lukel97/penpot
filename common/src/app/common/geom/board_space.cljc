@@ -427,9 +427,9 @@
   Closer, the offset is the rounding of the geometry alone."
   1e-6)
 
-(defn- affine-shape
-  "`transform-geometry` of `shape` for a `mtx` that is not a
-  translation. The box keeps its size. Page space centres the box on
+(defn- mapped-box-centre
+  "The centre of the box `selrect` of a shape with `points` after the
+  affine `mtx` that is not a translation. Page space centres the box on
   the points each time it transforms a shape, but a side shorter than
   0.01 grows to 0.01 from the corner (`grc/make-rect`), so the box of a
   shape with no width sits off the centre by up to 0.005, along the
@@ -437,30 +437,40 @@
   the centre of the points, which moves with them. Any other box goes
   to the map of its own centre, so its page view stays bit for bit the
   one it was before boards with no width needed this."
+  [selrect points mtx]
+  (let [w     (dm/get-prop selrect :width)
+        h     (dm/get-prop selrect :height)
+        cx    (+ (dm/get-prop selrect :x) (/ w 2))
+        cy    (+ (dm/get-prop selrect :y) (/ h 2))
+        four? (and (vector? points) (== 4 (count points)))
+        ;; The centre of the points: the middle of a diagonal, which an
+        ;; affine map keeps
+        px    (if four?
+                (/ (+ (dm/get-prop (nth points 0) :x) (dm/get-prop (nth points 2) :x)) 2)
+                cx)
+        py    (if four?
+                (/ (+ (dm/get-prop (nth points 0) :y) (dm/get-prop (nth points 2) :y)) 2)
+                cy)]
+    (if (or (> (mth/abs (- cx px)) box-offset-tolerance)
+            (> (mth/abs (- cy py)) box-offset-tolerance))
+      (gpt/point (+ (map-x mtx px py) (- cx px))
+                 (+ (map-y mtx px py) (- cy py)))
+      (gpt/point (map-x mtx cx cy)
+                 (map-y mtx cx cy)))))
+
+(defn- affine-shape
+  "`transform-geometry` of `shape` for a `mtx` that is not a
+  translation. The box keeps its size, centred where
+  `mapped-box-centre` puts it."
   [shape mtx]
   (let [selrect (:selrect shape)
-        points  (:points shape)
         w       (:width selrect)
         h       (:height selrect)
         cx      (+ (:x selrect) (/ w 2))
         cy      (+ (:y selrect) (/ h 2))
-        four?   (and (vector? points) (== 4 (count points)))
-        ;; The centre of the points: the middle of a diagonal, which an
-        ;; affine map keeps
-        px      (if four?
-                  (/ (+ (dm/get-prop (nth points 0) :x) (dm/get-prop (nth points 2) :x)) 2)
-                  cx)
-        py      (if four?
-                  (/ (+ (dm/get-prop (nth points 0) :y) (dm/get-prop (nth points 2) :y)) 2)
-                  cy)
-        off?    (or (> (mth/abs (- cx px)) box-offset-tolerance)
-                    (> (mth/abs (- cy py)) box-offset-tolerance))
-        cx'     (if off?
-                  (+ (map-x mtx px py) (- cx px))
-                  (map-x mtx cx cy))
-        cy'     (if off?
-                  (+ (map-y mtx px py) (- cy py))
-                  (map-y mtx cx cy))
+        centre  (mapped-box-centre selrect (:points shape) mtx)
+        cx'     (dm/get-prop centre :x)
+        cy'     (dm/get-prop centre :y)
         dx      (- cx' cx)
         dy      (- cy' cy)
         selrect (centered-rect cx' cy' w h)
@@ -510,6 +520,59 @@
 
     :else
     (affine-shape shape mtx)))
+
+(defn transform-box
+  "`shape` with its box, `:selrect` and `:points`, mapped with `mtx` as
+  `transform-geometry` maps them. When `mtx` turns, flips or scales,
+  `:x` and `:y` follow the box too; a translation leaves them as stored.
+  Transforms, labels and content stay as stored, so this is cheaper
+  than `transform-geometry` for readers of the box alone, such as
+  snapping."
+  [shape mtx]
+  (cond
+    (or (nil? shape) (identity-matrix? mtx))
+    shape
+
+    (not (valid-geometry? shape))
+    shape
+
+    (translation-only? mtx)
+    (let [dx     (dm/get-prop mtx :e)
+          dy     (dm/get-prop mtx :f)
+          points (dm/get-prop shape :points)]
+      (cond-> (assoc shape :selrect (translate-rect (dm/get-prop shape :selrect) dx dy))
+        (sequential? points)
+        (assoc :points (map-points #(translate-point % dx dy) points))))
+
+    :else
+    (let [selrect (dm/get-prop shape :selrect)
+          points  (dm/get-prop shape :points)
+          centre  (mapped-box-centre selrect points mtx)
+          selrect (centered-rect (dm/get-prop centre :x) (dm/get-prop centre :y)
+                                 (dm/get-prop selrect :width) (dm/get-prop selrect :height))]
+      (cond-> (assoc shape :selrect selrect)
+        (some? (dm/get-prop shape :x))
+        (assoc :x (dm/get-prop selrect :x))
+
+        (some? (dm/get-prop shape :y))
+        (assoc :y (dm/get-prop selrect :y))
+
+        (sequential? points)
+        (assoc :points (map-points #(transform-point % mtx) points))))))
+
+(defn transform-rect
+  "`rect` mapped with `mtx`: moved when `mtx` is a translation, and
+  otherwise the box of its mapped corners."
+  [rect mtx]
+  (cond
+    (identity-matrix? mtx)
+    rect
+
+    (translation-only? mtx)
+    (translate-rect rect (dm/get-prop mtx :e) (dm/get-prop mtx :f))
+
+    :else
+    (grc/points->rect (map-points #(transform-point % mtx) (grc/rect->points rect)))))
 
 ;; --- Page geometry of board-space shapes
 

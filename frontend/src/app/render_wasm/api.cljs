@@ -11,6 +11,7 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.exceptions :as ex]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.focus :as cpf]
    [app.common.files.helpers :as cfh]
    [app.common.fonts :as cfnt]
@@ -351,7 +352,8 @@
 
 (defn- build-reload-payload
   "Builds renderer reload payload from current application state.
-   Avoids keeping heavyweight object snapshots in memory."
+   Avoids keeping heavyweight object snapshots in memory. The renderer
+   gets the objects as stored, as the viewport gives them."
   []
   (let [state      @st/state
         file-id    (:current-file-id state)
@@ -366,6 +368,7 @@
         background (get page :background clr/canvas)]
     {:canvas canvas
      :base-objects (cpf/focus-objects objects focus)
+     :board-space? (cfbs/board-space-data? (dsh/lookup-file-data state file-id))
      :zoom zoom
      :vbox vbox
      :background background}))
@@ -2190,17 +2193,30 @@
       (request-render "set-modifiers"))))
 
 (defn initialize-viewport
+  "Loads `base-objects` into the renderer. With `board-space?` the
+  objects hold board-space geometry: the renderer computes their board
+  matrices once they are loaded, before the tiles are built."
   [base-objects zoom vbox &
-   {:keys [background background-opacity on-render on-shapes-ready force-sync]
+   {:keys [background background-opacity on-render on-shapes-ready force-sync board-space?]
     :or {background-opacity 1}}]
   (when (wasm/live?)
     (let [rgba (when background (sr-clr/hex->u32argb background background-opacity))
-          total-shapes (count (vals base-objects))]
+          total-shapes (count (vals base-objects))
+          on-shapes-ready
+          (if board-space?
+            (fn []
+              (when (wasm/live?)
+                (h/call wasm/internal-module "_set_board_space" true))
+              (when on-shapes-ready
+                (on-shapes-ready)))
+            on-shapes-ready)]
 
       ;; Stop Partial/ViewportReady follow-ups before we clear the shapes pool.
       (stop-progressive-render!)
       (when rgba (h/call wasm/internal-module "_set_canvas_background" rgba))
       (h/call wasm/internal-module "_set_view" zoom (- (:x vbox)) (- (:y vbox)))
+      ;; Loaded shapes take their board matrices at once, when all are in
+      (h/call wasm/internal-module "_set_board_space" false)
       (h/call wasm/internal-module "_init_shapes_pool" total-shapes)
       (set-objects base-objects on-render on-shapes-ready force-sync))))
 
@@ -2509,7 +2525,8 @@
            background-opacity
            on-render
            on-shapes-ready
-           force-sync]
+           force-sync
+           board-space?]
     :or {fonts []
          image-resources []
          background-opacity 1
@@ -2549,7 +2566,8 @@
                                 :background-opacity background-opacity
                                 :on-render on-render
                                 :on-shapes-ready on-shapes-ready
-                                :force-sync force-sync)
+                                :force-sync force-sync
+                                :board-space? board-space?)
            (sync-rulers-to-wasm! (rulers-state/from-store @st/state))
            (request-render "reload-renderer")
            (ug/dispatch! (ug/event "penpot:wasm:reload-complete"))

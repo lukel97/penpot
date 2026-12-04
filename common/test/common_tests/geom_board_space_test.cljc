@@ -565,6 +565,40 @@
     (t/is (nil? (:x page)))
     (t/is (nil? (:y page)))))
 
+(t/deftest the-box-of-a-moved-shape-matches-its-moved-geometry
+  (let [rect  (make-rect (uuid/next) (uuid/next) 10 20 30 40)
+        mtx   (gmt/translate-matrix 100.25 -7.5)
+        box   (gbs/transform-box rect mtx)
+        moved (gbs/transform-geometry rect mtx)]
+    (t/is (= (:selrect moved) (:selrect box)))
+    (t/is (= (:points moved) (:points box)))
+    ;; The rest is left as stored
+    (t/is (= (:x rect) (:x box)))))
+
+(t/deftest the-box-of-a-turned-shape-matches-its-turned-geometry
+  (doseq [mtx [(gmt/rotate-matrix 30)
+               (gmt/matrix -1 0 0 1 250.5 -3)
+               (gmt/multiply (gmt/translate-matrix 40 7) (gmt/matrix 1 0 0 -1 0 0))]]
+    (let [rect  (make-rect (uuid/next) (uuid/next) 10 20 30 40)
+          box   (gbs/transform-box rect mtx)
+          moved (gbs/transform-geometry rect mtx)]
+      (t/is (= (select-keys moved [:x :y :selrect :points])
+               (select-keys box [:x :y :selrect :points])))
+      ;; The rest is left as stored
+      (t/is (= (select-keys rect [:transform :rotation :flip-x :flip-y])
+               (select-keys box [:transform :rotation :flip-x :flip-y]))))))
+
+(t/deftest the-box-of-a-turned-path-keeps-its-content
+  (let [content (path/content [{:command :move-to :params {:x 0 :y 0}}
+                               {:command :line-to :params {:x 20 :y 10}}])
+        shape   (cts/setup-shape {:id (uuid/next) :type :path :name "Path"
+                                  :frame-id uuid/zero :parent-id uuid/zero
+                                  :content content})
+        mtx     (gmt/rotate-matrix 90)
+        box     (gbs/transform-box shape mtx)]
+    (t/is (= (:points (gbs/transform-geometry shape mtx)) (:points box)))
+    (t/is (= content (:content box)))))
+
 (defn- make-collapsed-board
   "A board of 0.01 by 0.01 at `x`, `y` in `frame-id` whose points have
   no width and are 0.009 high, as board \"frame 19543\" of file
@@ -601,6 +635,16 @@
                   (gbs/transform-geometry turn))]
     (t/is (rect-close? (:selrect board) (:selrect back))
           (pr-str (:selrect board) (:selrect back)))))
+
+(t/deftest the-box-of-a-turned-board-with-no-width-matches-its-turned-geometry
+  ;; Snapping reads the box where the turned board ends: off the centre
+  ;; of its points, as page space keeps it
+  (let [board (make-collapsed-board (uuid/next) uuid/zero 1013 5527.250071277276)
+        turn  (gmt/rotate-matrix 37 (gpt/point 4847.5 5956))
+        box   (gbs/transform-box board turn)
+        moved (gbs/transform-geometry board turn)]
+    (t/is (= (select-keys moved [:x :y :selrect :points])
+             (select-keys box [:x :y :selrect :points])))))
 
 (defn- page-view-close?
   "True when shapes `a` and `b` have the same page geometry."
@@ -714,6 +758,16 @@
   (let [rect (make-rect-turned-on-the-page)
         flip (gmt/matrix -1 0 0 1 1050 0)]
     (t/is (box-on-the-map-of-its-centre? rect flip (gbs/transform-geometry rect flip)))))
+
+(t/deftest a-rect-maps-to-the-box-of-its-corners
+  (let [rect   (grc/make-rect 0 0 10 10)
+        moved  (gbs/transform-rect rect (gmt/translate-matrix 5 6))
+        turned (gbs/transform-rect rect (gmt/rotate-matrix 90))]
+    (t/is (= [5.0 6.0 10.0 10.0] (mapv #(double (get moved %)) [:x :y :width :height])))
+    (t/is (close? -10 (:x turned)))
+    (t/is (close? 0 (:y turned)))
+    (t/is (close? 10 (:width turned)))
+    (t/is (close? 10 (:height turned)))))
 
 (def ^:private skewing-world
   "The world matrix of the space of a turned board resized along the

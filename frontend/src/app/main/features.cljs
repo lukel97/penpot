@@ -60,10 +60,12 @@
 
     ;; The WASM renderer uses the WASM text editor (v3). Keep forcing
     ;; text-editor/v2 as before; the viewport prefers wasm when both are on.
-    ;; Classic clears both editor features (SVG v1).
+    ;; Classic clears both editor features (SVG v1). Only the WASM
+    ;; renderer draws board-space geometry, so the SVG one never asks the
+    ;; backend for it.
     (if (contains? features "render-wasm/v1")
       (conj features "text-editor/v2" "text-editor-wasm/v1")
-      (disj features "text-editor/v2" "text-editor-wasm/v1"))))
+      (disj features "text-editor/v2" "text-editor-wasm/v1" "fdata/board-space"))))
 
 (defn get-enabled-features
   "An explicit lookup of enabled features for the current team"

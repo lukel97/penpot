@@ -8,6 +8,7 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.changes-builder :as pcb]
    [app.common.files.helpers :as cfh]
    [app.common.geom.point :as gpt]
@@ -92,7 +93,9 @@
          (->> (rx/from uris)
               (rx/map #(http/fetch-data-uri % false))
               (rx/ignore))
-         (->> (mw/ask! {:cmd :index/initialize :page page})
+         (->> (mw/ask! {:cmd :index/initialize
+                        :page page
+                        :board-space? (cfbs/board-space-data? (dsh/lookup-file-data state file-id))})
               (rx/ignore)))))))
 
 (defn initialize-page
