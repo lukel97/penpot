@@ -28,6 +28,7 @@
    [app.config :as cf]
    [app.db :as db]
    [app.db.sql :as-alias sql]
+   [app.features.board-space :as feat.board-space]
    [app.features.fdata :as feat.fdata]
    [app.features.logical-deletion :as ldel]
    [app.http.sse :as sse]
@@ -164,13 +165,16 @@
     (assoc mfile :permissions perms)))
 
 (defn get-file-etag
-  [{:keys [::rpc/profile-id]} {:keys [modified-at revn vern deleted-at permissions]}]
+  [{:keys [::rpc/profile-id] :as params} {:keys [modified-at revn vern deleted-at permissions]}]
   (str profile-id "/" revn "/" vern "/" (hash fmg/available-migrations) "/"
        (ct/format-inst modified-at :iso)
        "/"
        (uri/map->query-string permissions)
        "/"
-       (some-> deleted-at (ct/format-inst :iso))))
+       (some-> deleted-at (ct/format-inst :iso))
+       ;; A client holding the file in the other space must not get a 304
+       (when (feat.board-space/requested? params)
+         "/board-space")))
 
 (sv/defmethod ::get-file
   "Retrieve a file by its ID. Only authenticated users."
@@ -211,9 +215,17 @@
         ;; frontends that does not support pointer-map resolution
         ;; mechanism; this just resolves the pointers on backend and
         ;; return a complete file
+        ;;
+        ;; A board-space client gets its pages realized too, so they are
+        ;; converted here instead of on each fragment fetch.
         (if (and (contains? (:features file) "fdata/pointer-map")
-                 (not (contains? (:features params) "fdata/pointer-map")))
+                 (or (not (contains? (:features params) "fdata/pointer-map"))
+                     (feat.board-space/requested? params)))
           (feat.fdata/realize-pointers cfg file)
+          file)
+
+        (if (feat.board-space/requested? params)
+          (feat.board-space/file->board-space file)
           file)
 
         ;; `fdata/objects-map` is not negotiated: the feature is

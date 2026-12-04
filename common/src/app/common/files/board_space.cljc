@@ -191,6 +191,83 @@
         (update :options dissoc :board-space))
     data))
 
+(def ^:private geometry-keys
+  [:x :y :width :height :selrect :points :transform :transform-inverse
+   :rotation :flip-x :flip-y :content :position-data :svg-viewbox])
+
+(defn- same-geometry?
+  [a b]
+  (every? (fn [k] (identical? (get a k) (get b k))) geometry-keys))
+
+(defn- with-stored-geometry
+  "`shape` with the geometry of `stored`, its page-space version."
+  [shape stored]
+  (reduce (fn [shape k]
+            (if (contains? stored k)
+              (assoc shape k (get stored k))
+              (dissoc shape k)))
+          shape
+          geometry-keys))
+
+(defn- board-moved?
+  "True when board `after` has a different space than `before`, so its
+  contents move on the page."
+  [before after]
+  (and (gbs/board? after)
+       (or (nil? before)
+           (not= (dm/get-prop before :frame-id) (dm/get-prop after :frame-id))
+           (and (not (same-geometry? before after))
+                (not= (gbs/space-matrix before) (gbs/space-matrix after))))))
+
+(defn- into-descendants
+  [objects result id]
+  (reduce (fn [result child-id]
+            (into-descendants objects (conj result child-id) child-id))
+          result
+          (dm/get-prop (get objects id) :shapes)))
+
+(defn write-back-objects
+  "Page-space `stored` objects updated with the changes that took their
+  board-space version `before` to `after`. Only changed shapes and the
+  contents of boards whose space changed are converted: every other
+  shape keeps its stored value. A changed shape whose geometry and frame
+  did not change keeps its stored geometry, so it carries no rounding
+  from the round trip."
+  [stored before after]
+  (let [changed   (persistent!
+                   (reduce-kv (fn [result id shape]
+                                (if (identical? shape (get before id))
+                                  result
+                                  (conj! result id)))
+                              (transient [])
+                              after))
+        followers (reduce (fn [result id]
+                            (if (board-moved? (get before id) (get after id))
+                              (into-descendants after result id)
+                              result))
+                          #{}
+                          changed)
+        cache     (volatile! {})
+        write     (fn [result id]
+                    (let [shape    (get after id)
+                          previous (get before id)]
+                      (assoc result id
+                             (if (and (some? previous)
+                                      (not (contains? followers id))
+                                      (= (dm/get-prop previous :frame-id)
+                                         (dm/get-prop shape :frame-id))
+                                      (same-geometry? previous shape))
+                               (with-stored-geometry shape (get stored id))
+                               (gbs/shape->page after shape cache)))))
+        result    (reduce write stored changed)
+        result    (reduce write result (remove (set changed) followers))]
+    (reduce-kv (fn [result id _]
+                 (if (contains? after id)
+                   result
+                   (dissoc result id)))
+               result
+               before)))
+
 (defn get-rebase-matrix
   "Matrix that moves a shape stored in the space of board `from-id` to
   the space of board `to-id`, keeping its page position. Both frames

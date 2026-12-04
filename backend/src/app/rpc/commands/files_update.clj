@@ -20,6 +20,7 @@
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.board-space :as board-space]
    [app.features.fdata :as fdata]
    [app.features.file-changes :as fchanges]
    [app.features.file-snapshots :as fsnap]
@@ -201,6 +202,9 @@
                      (cfeat/check-client-features! (:features params))
                      (cfeat/check-file-features! (:features file)))
 
+        ;; Read from the client features: `params` gets the computed set
+        board-space? (board-space/requested? params)
+
         changes  (if changes-with-metadata
                    (->> changes-with-metadata (mapcat :changes) vec)
                    (vec changes))
@@ -219,7 +223,8 @@
                      (assoc :commits commits))
 
         cfg      (assoc cfg ::timestamp (ct/now)
-                        ::validation-timings (atom {}))
+                        ::validation-timings (atom {})
+                        ::board-space board-space?)
 
         tpoint   (ct/tpoint)]
 
@@ -656,6 +661,14 @@
       "stack-overflow" (throw (StackOverflowError. message))
       (ex/raise :type :validation :code :unknown-debug-fault :hint fault))))
 
+(defn- process-changes
+  "Applies `changes` to file `data`. Changes of a board-space client are
+  applied in board space and written back as page space."
+  [cfg data changes]
+  (if (::board-space cfg)
+    (board-space/process-changes data changes)
+    (cpc/process-changes data changes)))
+
 (defn- apply-changes
   "Applies and validates `changes`. With the `debug-save-faults` flag, a
   debug marker in them makes this fail with the error it names."
@@ -664,8 +677,7 @@
     (some-> (get-debug-fault changes) (raise-debug-fault)))
   (let [file (with-validation-timing cfg :process-changes-ms "process-changes"
                (update file :data (fn [data]
-                                    (-> data
-                                        (cpc/process-changes changes)
+                                    (-> (process-changes cfg data changes)
                                         (d/without-nils)))))]
     (validate-file cfg file libs changes skip-validate)
     file))
@@ -842,8 +854,7 @@
           (let [repaired (with-validation-timing cfg :reprocess-changes-ms "reprocess-changes"
                            (update (:file result) :data
                                    (fn [data]
-                                     (-> data
-                                         (cpc/process-changes changes)
+                                     (-> (process-changes cfg data changes)
                                          (d/without-nils)))))
                 scope    (into repair-changes changes)]
 

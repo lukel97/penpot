@@ -9,6 +9,7 @@
    [app.common.features :as ffeat]
    [app.common.files.board-space :as cfbs]
    [app.common.files.changes :as ch]
+   [app.common.geom.board-space :as gbs]
    [app.common.geom.matrix :as gmt]
    [app.common.math :as mth]
    [app.common.types.file :as ctf]
@@ -152,3 +153,39 @@
                         (get objects (:nested ids))))
     (t/is (shape-close? (get page-objects (:in-nested ids))
                         (cfbs/shape->page-space objects (get objects (:in-nested ids)))))))
+
+(t/deftest write-back-keeps-untouched-shapes
+  (let [stored (page-space-objects)
+        before (cfbs/objects->board-space stored)
+        after  (update before (:in-board ids) assoc :name "Renamed")
+        result (cfbs/write-back-objects stored before after)]
+    (t/is (identical? (get stored (:in-nested ids)) (get result (:in-nested ids))))
+    (t/is (= "Renamed" (get-in result [(:in-board ids) :name])))
+    (t/is (identical? (get-in stored [(:in-board ids) :selrect])
+                      (get-in result [(:in-board ids) :selrect])))))
+
+(t/deftest write-back-moves-the-contents-of-a-moved-board
+  (let [stored (page-space-objects)
+        before (cfbs/objects->board-space stored)
+        shift  (gmt/translate-matrix 50 0)
+        after  (update before (:board ids) gbs/transform-geometry shift)
+        result (cfbs/write-back-objects stored before after)]
+    (t/is (shape-close? (gbs/transform-geometry (get stored (:in-nested ids)) shift)
+                        (get result (:in-nested ids))))
+    (t/is (shape-close? (gbs/transform-geometry (get stored (:in-board ids)) shift)
+                        (get result (:in-board ids))))
+    (t/is (identical? (get stored (:other ids)) (get result (:other ids))))))
+
+(t/deftest write-back-keeps-children-of-a-renamed-board
+  (let [stored (page-space-objects)
+        before (cfbs/objects->board-space stored)
+        after  (assoc-in before [(:board ids) :name] "Renamed")
+        result (cfbs/write-back-objects stored before after)]
+    (t/is (identical? (get stored (:in-board ids)) (get result (:in-board ids))))))
+
+(t/deftest write-back-removes-deleted-shapes
+  (let [stored (page-space-objects)
+        before (cfbs/objects->board-space stored)
+        after  (dissoc before (:top ids))
+        result (cfbs/write-back-objects stored before after)]
+    (t/is (not (contains? result (:top ids))))))
