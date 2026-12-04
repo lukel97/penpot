@@ -9,7 +9,9 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.helpers :as cfh]
+   [app.common.geom.board-space :as gbs]
    [app.common.geom.matrix :as gmt]
    [app.common.geom.modifiers :as gm]
    [app.common.geom.point :as gpt]
@@ -811,28 +813,37 @@
               (rx/of (set-temporary-selrect selrect)
                      (set-temporary-modifiers modifiers)))))))))
 
-(defn propagate-structure-modifiers
-  [modif-tree objects]
-  (letfn [(propagate-children
-            [modif-tree parent-id modifiers]
-            (let [new-modifiers (ctm/select-child-structre-modifiers modifiers)]
-              (->> (get-in objects [parent-id :shapes])
-                   (reduce
-                    #(update-in %1 [%2 :modifiers] ctm/add-modifiers new-modifiers)
-                    modif-tree))))]
-    (loop [pending    (into [] (keys modif-tree))
-           modif-tree modif-tree]
-      (if-let [next (first pending)]
-        (let [pending (rest pending)
-              modifiers (get-in modif-tree [next :modifiers])
+(defn- child-structure-modifiers
+  "The structure modifiers of `parent` that its children take. In board
+  space the contents of a board follow it in its own space, so they keep
+  their rotation labels when the board rotates."
+  [modifiers parent board-space?]
+  (let [modifiers (ctm/select-child-structre-modifiers modifiers)]
+    (if (and board-space? (gbs/board? parent))
+      (update modifiers :structure-child
+              (fn [operations]
+                (into [] (remove #(= :rotation (:type %))) operations)))
+      modifiers)))
 
-              [pending modif-tree]
-              (if (ctm/has-structure-child? modifiers)
-                [(into pending (get-in objects [next :shapes]))
-                 (propagate-children modif-tree next modifiers)]
-                [pending modif-tree])]
-          (recur pending modif-tree))
-        modif-tree))))
+(defn propagate-structure-modifiers
+  "Gives the children of each shape in `modif-tree` its child structure
+  modifiers, down the tree, for `objects` in page space."
+  [modif-tree objects board-space?]
+  (loop [pending    (into [] (keys modif-tree))
+         modif-tree modif-tree]
+    (if-let [next (first pending)]
+      (let [pending   (rest pending)
+            modifiers (get-in modif-tree [next :modifiers])
+            parent    (get objects next)
+            children  (when (ctm/has-structure-child? modifiers)
+                        (child-structure-modifiers modifiers parent board-space?))]
+        (if (ctm/has-structure-child? children)
+          (recur (into pending (:shapes parent))
+                 (reduce #(update-in %1 [%2 :modifiers] ctm/add-modifiers children)
+                         modif-tree
+                         (:shapes parent)))
+          (recur pending modif-tree)))
+      modif-tree)))
 
 #_:clj-kondo/ignore
 (defn apply-wasm-modifiers
@@ -859,6 +870,18 @@
 
           (let [objects (dsh/lookup-page-objects state)
 
+                ;; Board-space shapes follow their board: a move writes the
+                ;; shapes that share the moved shape's space only.
+                board-space?
+                (cfbs/board-space-data? (dsh/lookup-file-data state))
+
+                subtree-ids
+                (fn [id]
+                  (if board-space?
+                    (gbs/space-members objects id)
+                    (or (get subtree-ids-by-id id)
+                        (cfh/get-children-ids-with-self objects id))))
+
                 geometry-entries
                 (parse-geometry-modifiers modif-tree)
 
@@ -878,13 +901,25 @@
                   ;; the shape on the pixel grid is known to WASM alone.
                   (reduce
                    (fn [acc [id data]]
-                     (let [t (:transform data)
-                           subtree-ids
-                           (or (get subtree-ids-by-id id)
-                               (cfh/get-children-ids-with-self objects id))]
-                       (reduce (fn [a sid] (assoc a sid t)) acc subtree-ids)))
+                     (let [t (:transform data)]
+                       (reduce (fn [a sid] (assoc a sid t)) acc (subtree-ids id))))
                    {}
                    geometry-entries)
+
+                  ;; Board space: render-wasm snaps the roots only, as in
+                  ;; `set-wasm-modifiers`, and the move is splatted onto the
+                  ;; shapes that share each root's space. Board contents
+                  ;; follow their board, so they need no entry.
+                  (and board-space? translation?)
+                  (let [entries (mapv (fn [[id data]] [id (assoc data :kind :parent)])
+                                      geometry-entries)
+                        roots   (into {} (wasm.api/propagate-modifiers entries snap-pixel? snap-ignore-axis))]
+                    (reduce
+                     (fn [acc [id data]]
+                       (let [t (get roots id (:transform data))]
+                         (reduce (fn [a sid] (assoc a sid t)) acc (subtree-ids id))))
+                     {}
+                     geometry-entries))
 
                   ;; Context lost / mid-reload: do not call into WASM. Use
                   ;; root transforms (and splat translation onto descendants
@@ -893,11 +928,8 @@
                   (if translation?
                     (reduce
                      (fn [acc [id data]]
-                       (let [t (:transform data)
-                             subtree-ids
-                             (or (get subtree-ids-by-id id)
-                                 (cfh/get-children-ids-with-self objects id))]
-                         (reduce (fn [a sid] (assoc a sid t)) acc subtree-ids)))
+                       (let [t (:transform data)]
+                         (reduce (fn [a sid] (assoc a sid t)) acc (subtree-ids id))))
                      {}
                      geometry-entries)
                     (into {}
@@ -906,6 +938,14 @@
 
                   :else
                   (into {} (wasm.api/propagate-modifiers geometry-entries snap-pixel? snap-ignore-axis)))
+
+                ;; Guides and comment threads live in page space
+                page-transforms
+                transforms
+
+                transforms
+                (cond-> transforms
+                  board-space? (as-> $ (cfbs/page-transforms->board objects $)))
 
                 transform-shape
                 (cached-transform transforms)
@@ -923,7 +963,7 @@
                     (assoc :attrs transform-attrs))
 
                 modif-tree
-                (propagate-structure-modifiers modif-tree (dsh/lookup-page-objects state))
+                (propagate-structure-modifiers modif-tree (dsh/lookup-page-objects state) board-space?)
 
                 ids
                 (into (set (keys modif-tree)) xf:without-uuid-zero (keys transforms))
@@ -954,8 +994,8 @@
                (rx/empty))
              (rx/of
               (clear-local-transform)
-              (ptk/event ::dwg/move-frame-guides {:ids ids :transforms transforms})
-              (ptk/event ::dwcm/move-frame-comment-threads transforms)
+              (ptk/event ::dwg/move-frame-guides {:ids ids :transforms page-transforms})
+              (ptk/event ::dwcm/move-frame-comment-threads page-transforms)
               (dwsh/update-shapes ids update-shape options))
 
              (if undo-transation?

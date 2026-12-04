@@ -17,6 +17,8 @@
   (:require
    [app.common.data.macros :as dm]
    [app.common.geom.board-space :as gbs]
+   [app.common.geom.shapes :as gsh]
+   [app.common.math :as mth]
    [app.common.uuid :as uuid]))
 
 #?(:clj (set! *warn-on-reflection* true))
@@ -298,3 +300,69 @@
   (when-not (= from-id to-id)
     (gbs/multiply (gbs/inverse (gbs/get-frame-world-matrix objects to-id cache))
                   (gbs/get-frame-world-matrix objects from-id cache))))
+
+(defn- follower-matrix?
+  "True when `mtx` moves a shape by less than the rounding of composing
+  board matrices: the shape only follows its board."
+  [mtx]
+  (or (nil? mtx)
+      (and (mth/close? 1 (dm/get-prop mtx :a) 1e-9)
+           (mth/close? 0 (dm/get-prop mtx :b) 1e-9)
+           (mth/close? 0 (dm/get-prop mtx :c) 1e-9)
+           (mth/close? 1 (dm/get-prop mtx :d) 1e-9)
+           (mth/close? 0 (dm/get-prop mtx :e) 1e-6)
+           (mth/close? 0 (dm/get-prop mtx :f) 1e-6))))
+
+(defn page-transforms->board
+  "Converts the page-space `transforms` of a gesture, a map from shape id
+  to matrix, to the space each shape is stored in, in board-space
+  `objects`: `W'⁻¹ · M · W`, with `W` and `W'` the world matrices of the
+  shape's frame before and after the gesture. Shapes that only follow
+  their board are left out, so a moved board writes itself only, and
+  shapes missing from `transforms` follow their board too: a shape that
+  stays on the page while its board's space changes needs an entry,
+  even the identity."
+  [objects transforms]
+  (let [old-cache (volatile! {})
+        new-cache (volatile! {})
+        inv-cache (volatile! {})]
+    (letfn [(frame-of [id]
+              (let [frame-id (dm/get-in objects [id :frame-id])]
+                (if (= frame-id id) uuid/zero frame-id)))
+
+            (new-world [frame-id]
+              (if (or (nil? frame-id) (= frame-id uuid/zero))
+                nil
+                (let [cached (get @new-cache frame-id ::none)]
+                  (if (not= cached ::none)
+                    cached
+                    (let [frame  (get objects frame-id)
+                          local  (to-board frame-id)
+                          frame' (cond-> frame (some? local) (gsh/apply-transform local))
+                          result (when (gbs/board? frame)
+                                   (gbs/multiply (new-world (frame-of frame-id))
+                                                 (gbs/space-matrix frame')))]
+                      (vswap! new-cache assoc frame-id result)
+                      result)))))
+
+            (new-world-inverse [frame-id]
+              (let [cached (get @inv-cache frame-id ::none)]
+                (if (not= cached ::none)
+                  cached
+                  (let [result (gbs/inverse (new-world frame-id))]
+                    (vswap! inv-cache assoc frame-id result)
+                    result))))
+
+            (to-board [id]
+              (when-let [mtx (get transforms id)]
+                (let [frame-id (frame-of id)]
+                  (gbs/multiply (new-world-inverse frame-id)
+                                (gbs/multiply mtx (gbs/get-frame-world-matrix objects frame-id old-cache))))))]
+
+      (reduce-kv (fn [result id _]
+                   (let [mtx (to-board id)]
+                     (if (follower-matrix? mtx)
+                       result
+                       (assoc result id mtx))))
+                 {}
+                 transforms))))

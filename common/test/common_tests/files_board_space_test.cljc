@@ -11,6 +11,8 @@
    [app.common.files.changes :as ch]
    [app.common.geom.board-space :as gbs]
    [app.common.geom.matrix :as gmt]
+   [app.common.geom.point :as gpt]
+   [app.common.geom.shapes :as gsh]
    [app.common.math :as mth]
    [app.common.types.file :as ctf]
    [app.common.types.shape :as cts]
@@ -43,6 +45,12 @@
        (every? true? (map (fn [p q] (and (mth/close? (:x p) (:x q) 1e-6)
                                          (mth/close? (:y p) (:y q) 1e-6)))
                           (:points a) (:points b)))))
+
+(defn- points-close?
+  [a b]
+  (every? true? (map (fn [p q] (and (mth/close? (:x p) (:x q) 1e-6)
+                                    (mth/close? (:y p) (:y q) 1e-6)))
+                     (:points a) (:points b))))
 
 (def ^:private ids
   {:board (uuid/next) :nested (uuid/next) :in-board (uuid/next) :in-nested (uuid/next)
@@ -213,3 +221,45 @@
         after  (assoc-in before [(:board ids) :name] "Renamed")]
     (t/is (= #{(:board ids)}
              (cfbs/page-changed-ids before after [(:board ids)])))))
+
+(t/deftest page-transforms-of-a-moved-board-write-the-board-only
+  (let [objects    (cfbs/objects->board-space (page-space-objects))
+        shift      (gmt/translate-matrix 50 20)
+        transforms (into {} (map (fn [id] [(get ids id) shift]))
+                         [:board :nested :in-board :in-nested])
+        local      (cfbs/page-transforms->board objects transforms)]
+    (t/is (= #{(:board ids)} (set (keys local))))
+    (t/is (gmt/close? shift (get local (:board ids))))))
+
+(t/deftest page-transforms-of-a-shape-apply-in-its-board-space
+  (let [page-objects (page-space-objects)
+        objects      (cfbs/objects->board-space page-objects)
+        shift        (gmt/translate-matrix 10 0)
+        rect-id      (:in-nested ids)
+        local        (cfbs/page-transforms->board objects {rect-id shift})
+        moved        (gsh/apply-transform (get objects rect-id) (get local rect-id))]
+    (t/is (= #{rect-id} (set (keys local))))
+    (t/is (shape-close? (gbs/transform-geometry (get page-objects rect-id) shift)
+                        (cfbs/shape->page-space objects moved)))))
+
+(t/deftest page-transforms-of-a-resized-board-keep-its-contents-on-the-page
+  ;; Scaling the nested board about its page origin changes its space, so
+  ;; its rect, which the gesture leaves in place (an identity entry, as
+  ;; render-wasm gives it), needs a local transform.
+  (let [page-objects (page-space-objects)
+        objects      (cfbs/objects->board-space page-objects)
+        nested       (get page-objects (:nested ids))
+        origin       (first (:points nested))
+        scale        (gmt/scale-matrix (gpt/point 2 1) origin)
+        rect-id      (:in-nested ids)
+        local        (cfbs/page-transforms->board objects {(:nested ids) scale
+                                                           rect-id (gmt/matrix)})
+        objects'     (reduce-kv (fn [objects id mtx]
+                                  (update objects id gsh/apply-transform mtx))
+                                objects
+                                local)]
+    ;; The skewed board can split the rect's geometry into selrect and
+    ;; transform another way, so compare where its corners land.
+    (t/is (= #{(:nested ids) rect-id} (set (keys local))))
+    (t/is (points-close? (get page-objects rect-id)
+                         (cfbs/shape->page-space objects' (get objects' rect-id))))))
