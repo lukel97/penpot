@@ -44,6 +44,7 @@
     "fdata/pointer-map"
     "fdata/shape-data-type"
     "fdata/path-data"
+    "fdata/board-space"
     "components/v2"
     "styles/v2"
     "layout/grid"
@@ -75,6 +76,9 @@
 ;; team feature field
 (def frontend-only-features
   #{"styles/v2"
+    ;; The client works with board-space geometry. Storage stays in
+    ;; page space: the backend converts where it serves and saves.
+    "fdata/board-space"
     "plugins/runtime"
     "text-editor/v2-html-paste"
     "text-editor/v2"
@@ -132,6 +136,7 @@
     :feature-text-editor-wasm "text-editor-wasm/v1"
     :feature-text-editor-wasm-html-paste "text-editor-wasm/v1-html-paste"
     :feature-render-wasm "render-wasm/v1"
+    :feature-board-space "fdata/board-space"
     :feature-variants "variants/v1"
     :feature-token-input "tokens/numeric-input"
     nil))

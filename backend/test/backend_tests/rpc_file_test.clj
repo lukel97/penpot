@@ -3293,8 +3293,10 @@
           out    (th/command! {::th/type :get-file
                                ::rpc/profile-id (:id profile)
                                :id file-id
+                               ;; Board space realizes the pages to convert them
                                :features (disj cfeat/supported-features
-                                               "fdata/objects-map")})]
+                                               "fdata/objects-map"
+                                               "fdata/board-space")})]
 
       (t/is (nil? (:error out)))
       (let [page (get-in out [:result :data :pages-index page-id])]

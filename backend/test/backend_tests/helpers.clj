@@ -122,8 +122,11 @@
                    app.loggers.audit/submit (constantly nil)
                    app.auth/derive-password identity
                    app.auth/verify-password (fn [a b] {:valid (= a b)})
+                   ;; Board space is a client opt-in: tests that need it
+                   ;; send the feature themselves
                    app.common.features/get-enabled-features
-                   (fn [& _] app.common.features/supported-features)]
+                   (fn [& _] (disj app.common.features/supported-features
+                                   "fdata/board-space"))]
        (cf/validate! :exit-on-error? false)
        (fs/create-dir "/tmp/penpot")
        (next)))))
