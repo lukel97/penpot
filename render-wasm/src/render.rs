@@ -19,7 +19,7 @@ pub mod text_editor;
 mod ui;
 mod vector;
 
-use skia_safe::{self as skia, Matrix, RRect, Rect};
+use skia_safe::{self as skia, Matrix, Rect};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -31,8 +31,8 @@ use crate::error::{Error, Result};
 use crate::globals::get_text_editor_state;
 use crate::math;
 use crate::shapes::{
-    all_with_ancestors, modifier_changes_text_layout, radius_to_sigma, Blur, BlurType, Corners,
-    Fill, Shadow, Shape, SolidColor, Stroke, StrokeKind, Type,
+    all_with_ancestors, fitted_rrect, modifier_changes_text_layout, radius_to_sigma, Blur,
+    BlurType, Corners, Fill, Shadow, Shape, SolidColor, Stroke, StrokeKind, Type,
 };
 use crate::state::{ShapesPoolMutRef, ShapesPoolRef};
 use crate::tiles::{self, PendingTiles, TileRect};
@@ -180,6 +180,9 @@ impl NodeRenderState {
         let mut transform = element.transform;
         transform.post_translate(bounds.center());
         transform.pre_translate(-bounds.center());
+        if let Some(board_matrix) = &element.board_matrix {
+            transform.post_concat(board_matrix);
+        }
 
         let corners = match &element.shape_type {
             Type::Rect(data) => data.corners,
@@ -236,9 +239,7 @@ impl NodeRenderState {
                     }
                 }
 
-                let mut transform = element.transform;
-                transform.post_translate(element.center());
-                transform.pre_translate(-element.center());
+                let transform = element.centered_transform();
 
                 let corners = match &element.shape_type {
                     Type::Frame(data) => data.corners,
@@ -748,11 +749,11 @@ impl RenderState {
     pub(crate) fn background_blur_clip_path(shape: &Shape, stroke_outset: f32) -> skia::Path {
         let base = match &shape.shape_type {
             Type::Rect(data) if data.corners.is_some() => {
-                let rrect = RRect::new_rect_radii(shape.selrect, data.corners.as_ref().unwrap());
+                let rrect = fitted_rrect(shape.selrect, data.corners.as_ref().unwrap());
                 skia::Path::rrect(rrect, None)
             }
             Type::Frame(data) if data.corners.is_some() => {
-                let rrect = RRect::new_rect_radii(shape.selrect, data.corners.as_ref().unwrap());
+                let rrect = fitted_rrect(shape.selrect, data.corners.as_ref().unwrap());
                 skia::Path::rrect(rrect, None)
             }
             Type::Rect(_) | Type::Frame(_) => skia::Path::rect(shape.selrect, None),
@@ -831,10 +832,7 @@ impl RenderState {
             .surfaces
             .get_render_context_translation(self.render_area, scale);
 
-        let center = shape.center();
-        let mut matrix = shape.transform;
-        matrix.post_translate(center);
-        matrix.pre_translate(-center);
+        let matrix = shape.centered_transform();
 
         self.surfaces.canvas(target_surface).save();
 
@@ -904,13 +902,11 @@ impl RenderState {
         } else {
             match &shape.shape_type {
                 Type::Rect(data) if data.corners.is_some() => {
-                    let rrect =
-                        RRect::new_rect_radii(shape.selrect, data.corners.as_ref().unwrap());
+                    let rrect = fitted_rrect(shape.selrect, data.corners.as_ref().unwrap());
                     canvas.clip_rrect(rrect, skia::ClipOp::Intersect, true);
                 }
                 Type::Frame(data) if data.corners.is_some() => {
-                    let rrect =
-                        RRect::new_rect_radii(shape.selrect, data.corners.as_ref().unwrap());
+                    let rrect = fitted_rrect(shape.selrect, data.corners.as_ref().unwrap());
                     canvas.clip_rrect(rrect, skia::ClipOp::Intersect, true);
                 }
                 Type::Rect(_) | Type::Frame(_) => {
@@ -1388,7 +1384,7 @@ impl RenderState {
             // Hard clip edge (antialias = false) to avoid alpha seam when clipping
             // semi-transparent content larger than the frame.
             if let Some(corners) = corners {
-                let rrect = RRect::new_rect_radii(bounds, corners);
+                let rrect = fitted_rrect(bounds, corners);
                 self.surfaces.apply_mut(surface_ids, |s| {
                     s.canvas().clip_rrect(rrect, skia::ClipOp::Intersect, false);
                 });
@@ -1539,11 +1535,8 @@ impl RenderState {
                 self.apply_clip_stack_to_surfaces(clips, target_surface as u32, scale, None);
             }
 
-            if !shape.transform.is_identity() {
-                let center = shape.center();
-                let mut matrix = shape.transform;
-                matrix.post_translate(center);
-                matrix.pre_translate(-center);
+            if shape.has_world_transform() {
+                let matrix = shape.centered_transform();
                 self.surfaces.apply_mut(target_surface as u32, |s| {
                     s.canvas().concat(&matrix);
                 });
@@ -1616,8 +1609,7 @@ impl RenderState {
 
         // Only save canvas state if we have clipping or transforms
         // For simple shapes without clipping, skip expensive save/restore
-        let needs_save =
-            clip_bounds.is_some() || offset.is_some() || !shape.transform.is_identity();
+        let needs_save = clip_bounds.is_some() || offset.is_some() || shape.has_world_transform();
 
         if needs_save {
             self.surfaces.apply_mut(surface_ids, |s| {
@@ -1675,10 +1667,7 @@ impl RenderState {
             None
         };
 
-        let center = shape.center();
-        let mut matrix = shape.transform;
-        matrix.post_translate(center);
-        matrix.pre_translate(-center);
+        let mut matrix = shape.centered_transform();
 
         // Apply the additional transformation matrix if exists
         if let Some(offset) = offset {
@@ -2250,7 +2239,7 @@ impl RenderState {
             }
 
             // Also require selrect to be visible; used for drag delta placement.
-            let selrect = shape.selrect();
+            let selrect = shape.world_selrect();
             if !selrect.intersects(viewport) {
                 continue;
             }
@@ -2959,7 +2948,7 @@ impl RenderState {
             let canvas = self.surfaces.canvas(target_surface);
             canvas.concat(&total_matrix);
             if let Some(corners) = corners {
-                let rrect = RRect::new_rect_radii(*bounds, corners);
+                let rrect = fitted_rrect(*bounds, corners);
                 canvas.clip_rrect(rrect, skia::ClipOp::Intersect, antialias);
             } else {
                 canvas.clip_rect(*bounds, skia::ClipOp::Intersect, antialias);
@@ -3210,7 +3199,7 @@ impl RenderState {
     }
 
     pub fn get_shape_selrect_bounds(&mut self, shape: &Shape) -> Rect {
-        let rect = shape.selrect();
+        let rect = shape.world_selrect();
         self.get_rect_bounds(rect)
     }
 
@@ -3530,12 +3519,9 @@ impl RenderState {
         });
 
         let use_low_zoom_path = scale <= 1.0 && combined_blur.is_none();
-        let mut transform_matrix = shape.transform;
-        let center = shape.center();
-        // Re-center the matrix so rotations/scales happen around the shape center,
+        // Centred so rotations/scales happen around the shape center,
         // matching how the shape itself is rendered.
-        transform_matrix.post_translate(center);
-        transform_matrix.pre_translate(-center);
+        let transform_matrix = shape.centered_transform();
 
         // Transform the local shadow offset into world coordinates so that rotations/scales
         // applied to the shape are respected when positioning the shadow.
@@ -4041,7 +4027,7 @@ impl RenderState {
                         element_extrect.intersects(area)
                             && !transformed_element.visually_insignificant(scale, tree)
                     } else {
-                        let selrect = transformed_element.selrect();
+                        let selrect = transformed_element.world_selrect();
                         selrect.intersects(area)
                             && !transformed_element.visually_insignificant(scale, tree)
                     };
@@ -4086,7 +4072,7 @@ impl RenderState {
                         let crop_image = &crop.image;
                         let crop_src_selrect = crop.src_selrect;
 
-                        let cur_selrect = tree.get(&node_id).map(|s| s.selrect());
+                        let cur_selrect = tree.get(&node_id).map(|s| s.world_selrect());
                         let (dx, dy) = match cur_selrect {
                             Some(cur) => (
                                 cur.left - crop_src_selrect.left,

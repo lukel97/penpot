@@ -353,7 +353,7 @@ pub extern "C" fn text_editor_set_cursor_from_point(x: f32, y: f32) {
         let Some(shape) = state.shapes.get(&shape_id) else {
             return;
         };
-        let shape_matrix = shape.get_matrix();
+        let shape_matrix = shape.get_page_matrix();
         let Type::Text(text_content) = &shape.shape_type else {
             return;
         };

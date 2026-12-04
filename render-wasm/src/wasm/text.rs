@@ -420,7 +420,7 @@ fn text_in_view(shape: &Shape) -> bool {
     let mut area = render_state.viewbox.area;
     let margin = crate::tiles::TILE_SIZE / render_state.get_scale().max(0.01);
     area.outset((margin, margin));
-    area.intersects(shape.selrect)
+    area.intersects(shape.world_selrect())
 }
 
 /// Returns true when Skia layout actually ran.
@@ -467,7 +467,7 @@ pub(crate) fn layout_texts_in_view(state: &mut State) {
                 let Type::Text(content) = &shape.shape_type else {
                     return None;
                 };
-                if !area.intersects(shape.selrect) {
+                if !area.intersects(shape.world_selrect()) {
                     return None;
                 }
                 if content.has_usable_paint_layout(shape) {

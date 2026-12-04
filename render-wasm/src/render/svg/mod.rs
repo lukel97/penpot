@@ -40,12 +40,8 @@ fn collect_font_aliases(tree: ShapesPoolRef, id: &Uuid, out: &mut HashSet<String
 fn svg_page_bounds(shape: &Shape, tree: ShapesPoolRef, scale: f32) -> skia::Rect {
     if matches!(shape.shape_type, Type::Text(_)) {
         let mut bounds = Bounds::from_rect(&shape.layer_bounds());
-        if !shape.transform.is_identity() {
-            let mut matrix = shape.transform;
-            let center = shape.center();
-            matrix.post_translate(center);
-            matrix.pre_translate(-center);
-            bounds.transform_mut(&matrix);
+        if shape.has_world_transform() {
+            bounds.transform_mut(&shape.centered_transform());
         }
         bounds.to_rect()
     } else {

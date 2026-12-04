@@ -1,9 +1,9 @@
 use crate::error::{Error, Result};
-use crate::shapes::Shape;
+use crate::shapes::{fitted_rrect, Shape};
 use crate::view::Viewbox;
 use crate::{get_gpu_state, performance};
 
-use skia_safe::{self as skia, IRect, Paint, RRect, Rect};
+use skia_safe::{self as skia, IRect, Paint, Rect};
 
 use super::{gpu_state::GpuState, tiles, tiles::Tile, tiles::TileRect, tiles::TileViewbox};
 use crate::math::Point;
@@ -1103,7 +1103,7 @@ impl Surfaces {
             } else {
                 corners
             };
-            let rrect = RRect::new_rect_radii(rect, &corners);
+            let rrect = fitted_rrect(rect, &corners);
             self.canvas_and_mark_dirty(id).draw_rrect(rrect, paint);
         } else {
             self.canvas_and_mark_dirty(id).draw_rect(rect, paint);

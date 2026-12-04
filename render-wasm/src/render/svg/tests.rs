@@ -4043,3 +4043,27 @@ fn raster_export_of_masked_group_draws_inner_shadow() {
     // Outside the circle the mask still clears everything.
     assert_eq!(raster_pixel(&png, (3, 3)).a(), 0);
 }
+
+#[test]
+fn a_text_root_in_a_board_exports_as_it_does_on_the_page() {
+    let export = |board_matrix: Option<skia::Matrix>| {
+        let mut pool = ShapesPool::new();
+        let id = uid(1);
+        add_solid_text(
+            &mut pool,
+            id,
+            (10.0, 20.0, 110.0, 50.0),
+            "Hi",
+            14.0,
+            skia::Color::BLACK,
+        );
+        pool.get_mut(&id)
+            .expect("text")
+            .set_board_matrix(board_matrix);
+        render(&pool, id)
+    };
+    assert_eq!(
+        export(Some(skia::Matrix::translate((100.0, 50.0)))),
+        export(None)
+    );
+}

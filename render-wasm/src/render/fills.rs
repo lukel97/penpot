@@ -4,7 +4,7 @@ use super::{filters, RenderState, SurfaceId};
 use crate::error::Result;
 use crate::get_resources;
 use crate::render::{get_image_dest_rect, get_source_rect};
-use crate::shapes::{merge_fills, Fill, Frame, ImageFill, Rect, Shape, Type};
+use crate::shapes::{fitted_rrect, merge_fills, Fill, Frame, ImageFill, Rect, Shape, Type};
 
 // Set the clipping area to the shape outline within the container bounds
 fn clip_to_shape(
@@ -21,7 +21,7 @@ fn clip_to_shape(
             corners: Some(corners),
             ..
         }) => {
-            let rrect: RRect = RRect::new_rect_radii(container, corners);
+            let rrect: RRect = fitted_rrect(*container, corners);
             canvas.clip_rrect(rrect, skia::ClipOp::Intersect, antialias);
         }
         Type::Rect(_) | Type::Frame(_) => {

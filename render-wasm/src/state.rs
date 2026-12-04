@@ -1,5 +1,5 @@
-use skia_safe::{self as skia, textlayout::FontCollection, Path, Point};
-use std::collections::HashMap;
+use skia_safe::{self as skia, textlayout::FontCollection, Matrix, Path, Point};
+use std::collections::{HashMap, HashSet};
 
 mod shapes_pool;
 mod text_editor;
@@ -12,7 +12,7 @@ pub use ui::UIState;
 use crate::error::{Error, Result};
 use crate::render::raster::RasterFormat;
 use crate::render::FrameType;
-use crate::shapes::{grid_layout::grid_cell_data, FontFamily, Shape};
+use crate::shapes::{grid_layout::grid_cell_data, FontFamily, Shape, Type};
 use crate::uuid::Uuid;
 use crate::{get_render_state, get_resources, has_render_state, tiles};
 
@@ -28,6 +28,9 @@ pub(crate) struct State {
     pub saved_shapes: Option<ShapesPool>,
     /// True while the first bulk load of shapes is in progress.
     pub loading: bool,
+    /// True when shapes store their geometry in the space of their
+    /// nearest board, so each one draws through its board matrix.
+    pub board_space: bool,
     /// Progressive multi-page PDF export (begin / add-page / finish).
     pub pdf_export: Option<crate::render::pdf::PdfExportSession>,
 }
@@ -40,6 +43,7 @@ impl State {
             shapes: ShapesPool::new(),
             saved_shapes: None,
             loading: false,
+            board_space: false,
             pdf_export: None,
         }
     }
@@ -316,6 +320,7 @@ impl State {
         }
 
         shape.set_parent(id);
+        let current_id = shape.id;
 
         // Note: We don't call parent.add_child() here because we are
         // asuming the parent is updating its children list via set_children() calls.
@@ -324,6 +329,106 @@ impl State {
         // Invalidate parent's extrect so it gets recalculated to include the new child
         if let Some(parent) = self.shapes.get_mut(&id) {
             parent.invalidate_extrect();
+        }
+
+        // The subtree now lives in the space of its new parent
+        if self.board_space && !self.loading {
+            for id in self.subtree_ids(&current_id) {
+                self.touch_shape(id);
+            }
+            self.refresh_board_matrices_from(&current_id);
+        }
+    }
+
+    /// Turns board-space geometry on or off. Turning it on computes the
+    /// board matrix of every shape, so call it once the shapes are loaded.
+    pub fn set_board_space(&mut self, enabled: bool) {
+        self.board_space = enabled;
+        if enabled {
+            self.refresh_board_matrices(&Uuid::nil(), None);
+        } else {
+            for shape in self.shapes.iter_mut() {
+                shape.set_board_matrix(None);
+            }
+        }
+    }
+
+    /// `id` and all its descendants.
+    fn subtree_ids(&self, id: &Uuid) -> Vec<Uuid> {
+        let mut result = Vec::new();
+        let mut seen = HashSet::new();
+        let mut pending = vec![*id];
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            result.push(id);
+            if let Some(shape) = self.shapes.get_raw(&id) {
+                pending.extend(shape.children.iter().copied());
+            }
+        }
+        result
+    }
+
+    /// Sets the board matrix of `id` and its descendants, starting from
+    /// the space its parent gives its children.
+    pub fn refresh_board_matrices_from(&mut self, id: &Uuid) {
+        let space = self
+            .shapes
+            .get_raw(id)
+            .and_then(|shape| shape.parent_id)
+            .and_then(|parent_id| self.shapes.get_raw(&parent_id))
+            .and_then(|parent| parent.children_space());
+        self.refresh_board_matrices(id, space);
+    }
+
+    fn refresh_board_matrices(&mut self, id: &Uuid, space: Option<Matrix>) {
+        let mut seen = HashSet::new();
+        let mut pending = vec![(*id, space)];
+        while let Some((id, space)) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(shape) = self.shapes.get_mut(&id) else {
+                continue;
+            };
+            if !id.is_nil() {
+                shape.set_board_matrix(space);
+            }
+            let children_space = shape.children_space();
+            pending.extend(shape.children.iter().map(|child| (*child, children_space)));
+        }
+    }
+
+    /// Called before the selrect or transform of the current shape
+    /// changes. When it is a board with contents and `next_space`, its
+    /// space after the change, differs from the current one, touches the
+    /// contents while they are still in place and returns true: the
+    /// caller then calls `refresh_current_board_contents` after the
+    /// change.
+    pub fn touch_board_contents(&mut self, next_space: impl Fn(&Shape) -> Matrix) -> bool {
+        if !self.board_space || self.loading {
+            return false;
+        }
+        let Some(shape) = self.current_shape() else {
+            return false;
+        };
+        if !matches!(shape.shape_type, Type::Frame(_))
+            || shape.children.is_empty()
+            || next_space(shape) == shape.space_matrix()
+        {
+            return false;
+        }
+        let id = shape.id;
+        for descendant in self.subtree_ids(&id).into_iter().skip(1) {
+            self.touch_shape(descendant);
+        }
+        true
+    }
+
+    pub fn refresh_current_board_contents(&mut self) {
+        if let Some(id) = self.current_id {
+            self.refresh_board_matrices_from(&id);
         }
     }
 
@@ -430,5 +535,494 @@ impl State {
             .get(&id)
             .map(|shape| shape.extrect(&self.shapes, 1.0));
         get_render_state().mark_touched_with_prev(id, prev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Rect;
+    use crate::shapes::{
+        modifier_changes_text_layout, Bool, Fill, Frame, Group, Path, SolidColor, TextContent,
+        ToPath,
+    };
+
+    const TOLERANCE: f32 = 1e-3;
+
+    fn rect_close(a: Rect, b: Rect) -> bool {
+        (a.left - b.left).abs() < TOLERANCE
+            && (a.top - b.top).abs() < TOLERANCE
+            && (a.right - b.right).abs() < TOLERANCE
+            && (a.bottom - b.bottom).abs() < TOLERANCE
+    }
+
+    fn add_shape(
+        state: &mut State,
+        id: Uuid,
+        parent: Uuid,
+        board: bool,
+        xywh: (f32, f32, f32, f32),
+    ) {
+        let (x, y, w, h) = xywh;
+        let shape = state.shapes.add_shape(id);
+        if board {
+            shape.set_shape_type(Type::Frame(Frame::default()));
+        }
+        shape.set_selrect(x, y, x + w, y + h);
+        shape.set_parent(parent);
+        state.shapes.get_mut(&parent).expect("parent").add_child(id);
+    }
+
+    /// The root, a board at (100, 50) holding a rect at local (10, 20) and
+    /// a nested board at local (40, 0) holding a rect at local (1, 2).
+    fn nested_state() -> (State, [Uuid; 4]) {
+        let mut state = State::new();
+        state.init_shapes_pool(5);
+        let ids = [
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
+        let [board, rect, nested, inner] = ids;
+        state
+            .shapes
+            .add_shape(Uuid::nil())
+            .set_shape_type(Type::Frame(Frame::default()));
+        add_shape(
+            &mut state,
+            board,
+            Uuid::nil(),
+            true,
+            (100.0, 50.0, 200.0, 100.0),
+        );
+        add_shape(&mut state, rect, board, false, (10.0, 20.0, 30.0, 40.0));
+        add_shape(&mut state, nested, board, true, (40.0, 0.0, 50.0, 50.0));
+        add_shape(&mut state, inner, nested, false, (1.0, 2.0, 3.0, 4.0));
+        (state, ids)
+    }
+
+    fn world(state: &State, id: &Uuid) -> Rect {
+        state.shapes.get(id).expect("shape").bounds().to_rect()
+    }
+
+    #[test]
+    fn without_board_space_geometry_is_on_the_page() {
+        let (state, [_, rect, _, _]) = nested_state();
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(10.0, 20.0, 30.0, 40.0)
+        ));
+    }
+
+    #[test]
+    fn board_space_composes_nested_boards() {
+        let (mut state, [board, rect, nested, inner]) = nested_state();
+        state.set_board_space(true);
+        assert!(rect_close(
+            world(&state, &board),
+            Rect::from_xywh(100.0, 50.0, 200.0, 100.0)
+        ));
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(110.0, 70.0, 30.0, 40.0)
+        ));
+        assert!(rect_close(
+            world(&state, &nested),
+            Rect::from_xywh(140.0, 50.0, 50.0, 50.0)
+        ));
+        assert!(rect_close(
+            world(&state, &inner),
+            Rect::from_xywh(141.0, 52.0, 3.0, 4.0)
+        ));
+        let extrect = state
+            .shapes
+            .get(&inner)
+            .expect("inner")
+            .extrect(&state.shapes, 1.0);
+        assert!(rect_close(extrect, Rect::from_xywh(141.0, 52.0, 3.0, 4.0)));
+    }
+
+    #[test]
+    fn a_rotated_board_rotates_its_contents() {
+        // Board (100, 100, 200, 100) rotated 90° about its centre: local
+        // (10, 10, 20, 20) lands on x in [220, 240], y in [60, 80].
+        let mut state = State::new();
+        state.init_shapes_pool(3);
+        let board = Uuid::new_v4();
+        let rect = Uuid::new_v4();
+        state
+            .shapes
+            .add_shape(Uuid::nil())
+            .set_shape_type(Type::Frame(Frame::default()));
+        add_shape(
+            &mut state,
+            board,
+            Uuid::nil(),
+            true,
+            (100.0, 100.0, 200.0, 100.0),
+        );
+        state
+            .shapes
+            .get_mut(&board)
+            .expect("board")
+            .set_transform(0.0, 1.0, -1.0, 0.0, 0.0, 0.0);
+        add_shape(&mut state, rect, board, false, (10.0, 10.0, 20.0, 20.0));
+        state.set_board_space(true);
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_ltrb(220.0, 60.0, 240.0, 80.0)
+        ));
+    }
+
+    #[test]
+    fn moving_a_board_moves_its_contents() {
+        let (mut state, [board, rect, _, inner]) = nested_state();
+        state.set_board_space(true);
+        state.use_shape(board);
+        let next = Rect::from_xywh(150.0, 50.0, 200.0, 100.0);
+        assert!(
+            state.touch_board_contents(|shape| Shape::space_matrix_for(&next, &shape.transform))
+        );
+        state.current_shape_mut().expect("board").set_selrect(
+            next.left,
+            next.top,
+            next.right,
+            next.bottom,
+        );
+        state.refresh_current_board_contents();
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(160.0, 70.0, 30.0, 40.0)
+        ));
+        assert!(rect_close(
+            world(&state, &inner),
+            Rect::from_xywh(191.0, 52.0, 3.0, 4.0)
+        ));
+    }
+
+    #[test]
+    fn growing_a_board_from_its_far_corner_keeps_its_contents() {
+        let (mut state, [board, _, _, _]) = nested_state();
+        state.set_board_space(true);
+        state.use_shape(board);
+        let next = Rect::from_xywh(100.0, 50.0, 300.0, 150.0);
+        assert!(
+            !state.touch_board_contents(|shape| Shape::space_matrix_for(&next, &shape.transform))
+        );
+    }
+
+    #[test]
+    fn reparenting_moves_a_shape_to_the_space_of_its_new_board() {
+        let (mut state, [_, rect, nested, _]) = nested_state();
+        state.set_board_space(true);
+        state.use_shape(rect);
+        state.set_parent_for_current_shape(nested);
+        // Its stored geometry is now read in the nested board's space.
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(150.0, 70.0, 30.0, 40.0)
+        ));
+    }
+
+    #[test]
+    fn a_move_modifier_moves_the_board_matrix_only() {
+        let (mut state, [_, rect, _, _]) = nested_state();
+        state.set_board_space(true);
+        let shape = state.shapes.get(&rect).expect("rect").clone();
+        let moved = shape.transformed(Some(&Matrix::translate((5.0, 0.0))), None);
+        assert_eq!(moved.selrect, shape.selrect);
+        assert!(rect_close(
+            moved.bounds().to_rect(),
+            Rect::from_xywh(115.0, 70.0, 30.0, 40.0)
+        ));
+    }
+
+    #[test]
+    fn a_scale_modifier_applies_in_the_board_space() {
+        let (mut state, [_, rect, _, _]) = nested_state();
+        state.set_board_space(true);
+        let shape = state.shapes.get(&rect).expect("rect").clone();
+        // Scale by 2 about the rect's page corner (110, 70).
+        let mut scale = Matrix::scale((2.0, 2.0));
+        scale.pre_translate((-110.0, -70.0));
+        scale.post_translate((110.0, 70.0));
+        let scaled = shape.transformed(Some(&scale), None);
+        assert!(rect_close(
+            scaled.bounds().to_rect(),
+            Rect::from_xywh(110.0, 70.0, 60.0, 80.0)
+        ));
+        assert!(rect_close(
+            scaled.selrect,
+            Rect::from_xywh(10.0, 20.0, 60.0, 80.0)
+        ));
+    }
+
+    #[test]
+    fn strokes_snap_where_the_contents_of_a_board_land() {
+        let (mut state, [_, rect, nested, inner]) = nested_state();
+        state.set_board_space(true);
+        let shape = |id: &Uuid| state.shapes.get(id).expect("shape");
+        assert_eq!(shape(&rect).pixel_snap_offset(), Point::new(100.0, 50.0));
+        assert_eq!(shape(&nested).pixel_snap_offset(), Point::new(100.0, 50.0));
+        assert_eq!(shape(&inner).pixel_snap_offset(), Point::new(140.0, 50.0));
+    }
+
+    #[test]
+    fn the_page_selrect_keeps_its_size_under_a_rotated_board() {
+        // The board of a_rotated_board_rotates_its_contents with a 40 x 20
+        // rect whose centre lands on (230, 80).
+        let mut state = State::new();
+        state.init_shapes_pool(3);
+        let board = Uuid::new_v4();
+        let rect = Uuid::new_v4();
+        state
+            .shapes
+            .add_shape(Uuid::nil())
+            .set_shape_type(Type::Frame(Frame::default()));
+        add_shape(
+            &mut state,
+            board,
+            Uuid::nil(),
+            true,
+            (100.0, 100.0, 200.0, 100.0),
+        );
+        state
+            .shapes
+            .get_mut(&board)
+            .expect("board")
+            .set_transform(0.0, 1.0, -1.0, 0.0, 0.0, 0.0);
+        add_shape(&mut state, rect, board, false, (10.0, 10.0, 40.0, 20.0));
+        state.set_board_space(true);
+        let shape = state.shapes.get(&rect).expect("rect");
+        assert!(rect_close(
+            shape.page_selrect(),
+            Rect::from_ltrb(210.0, 70.0, 250.0, 90.0)
+        ));
+        assert!(rect_close(
+            shape.world_selrect(),
+            Rect::from_ltrb(220.0, 60.0, 240.0, 100.0)
+        ));
+    }
+
+    #[test]
+    fn a_filled_board_finds_its_contents_inside_it_for_its_shadow() {
+        let (mut state, [board, ..]) = nested_state();
+        {
+            let shape = state.shapes.get_mut(&board).expect("board");
+            shape.add_fill(Fill::Solid(SolidColor(skia::Color::WHITE)));
+            shape.set_clip(false);
+        }
+        state.set_board_space(true);
+        let shape = state.shapes.get(&board).expect("board");
+        assert!(shape.uses_direct_container_drop_shadow(&state.shapes));
+        assert!(shape.container_fill_covers_shadow_descendants(&state.shapes));
+    }
+
+    /// The board of a_rotated_board_rotates_its_contents, turned 90°, with
+    /// a child of `shape_type` at local (10, 10), 40 x 20: on the page it
+    /// is 20 wide and 40 tall, centred on (230, 80).
+    fn rotated_state(shape_type: Type) -> (State, Uuid) {
+        let mut state = State::new();
+        state.init_shapes_pool(3);
+        let board = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        state
+            .shapes
+            .add_shape(Uuid::nil())
+            .set_shape_type(Type::Frame(Frame::default()));
+        add_shape(
+            &mut state,
+            board,
+            Uuid::nil(),
+            true,
+            (100.0, 100.0, 200.0, 100.0),
+        );
+        state
+            .shapes
+            .get_mut(&board)
+            .expect("board")
+            .set_transform(0.0, 1.0, -1.0, 0.0, 0.0, 0.0);
+        add_shape(&mut state, child, board, false, (10.0, 10.0, 40.0, 20.0));
+        state
+            .shapes
+            .get_mut(&child)
+            .expect("child")
+            .set_shape_type(shape_type);
+        state.set_board_space(true);
+        (state, child)
+    }
+
+    /// Scales the page by `sx`, `sy` about (230, 80).
+    fn page_scale(sx: f32, sy: f32) -> Matrix {
+        let mut scale = Matrix::scale((sx, sy));
+        scale.pre_translate((-230.0, -80.0));
+        scale.post_translate((230.0, 80.0));
+        scale
+    }
+
+    #[test]
+    fn a_scale_modifier_follows_the_page_axes_in_a_rotated_board() {
+        let (state, rect) = rotated_state(Type::Rect(Default::default()));
+        let shape = state.shapes.get(&rect).expect("rect");
+        // Twice as tall on the page is twice as wide in the board.
+        let scaled = shape.transformed(Some(&page_scale(1.0, 2.0)), None);
+        assert!(crate::math::identitish(&scaled.transform));
+        assert!(rect_close(
+            scaled.selrect,
+            Rect::from_ltrb(-10.0, 10.0, 70.0, 30.0)
+        ));
+        assert!(rect_close(
+            scaled.bounds().to_rect(),
+            Rect::from_ltrb(220.0, 40.0, 240.0, 120.0)
+        ));
+    }
+
+    #[test]
+    fn a_group_flattens_when_it_is_upright_on_the_page() {
+        let (mut state, group) = rotated_state(Type::Group(Group::default()));
+        state.shapes.get_mut(&group).expect("group").set_clip(false);
+        // It turns with the board.
+        assert!(!state.shapes.get(&group).expect("group").can_flatten());
+        // It turns back, to stand upright on the page.
+        state
+            .shapes
+            .get_mut(&group)
+            .expect("group")
+            .set_transform(0.0, -1.0, 1.0, 0.0, 0.0, 0.0);
+        assert!(state.shapes.get(&group).expect("group").can_flatten());
+
+        let (mut state, [_, rect, _, _]) = nested_state();
+        {
+            let shape = state.shapes.get_mut(&rect).expect("rect");
+            shape.set_shape_type(Type::Group(Group::default()));
+            shape.set_clip(false);
+        }
+        state.set_board_space(true);
+        assert!(state.shapes.get(&rect).expect("group").can_flatten());
+    }
+
+    #[test]
+    fn a_text_in_a_rotated_board_lays_out_again_when_its_page_width_changes() {
+        let (state, text) = rotated_state(Type::Text(TextContent::default()));
+        let shape = state.shapes.get(&text).expect("text");
+        // Its width runs down the page.
+        assert!(modifier_changes_text_layout(shape, &page_scale(1.0, 2.0)));
+        assert!(!modifier_changes_text_layout(shape, &page_scale(2.0, 1.0)));
+    }
+
+    #[test]
+    fn the_text_box_matrix_takes_the_box_to_the_page() {
+        let (mut state, [_, rect, _, _]) = nested_state();
+        state.set_board_space(true);
+        let matrix = state.shapes.get(&rect).expect("rect").get_page_matrix();
+        assert_eq!(matrix.map_point((0.0, 0.0)), Point::new(110.0, 70.0));
+    }
+
+    #[test]
+    fn the_path_of_a_board_holds_its_contents_where_they_are() {
+        let (mut state, [_, _, nested, _]) = nested_state();
+        state.set_board_space(true);
+        // The nested board is stored at (40, 0) in the space of its parent
+        // and its rect at (1, 2) in its own: (41, 2) in the parent's.
+        let path = state
+            .shapes
+            .get(&nested)
+            .expect("nested")
+            .to_path(&state.shapes);
+        assert!(rect_close(
+            path.bounds().to_rect(),
+            Rect::from_ltrb(40.0, 0.0, 90.0, 50.0)
+        ));
+        assert!(path
+            .segments()
+            .contains(&crate::shapes::Segment::MoveTo((41.0, 2.0))));
+    }
+
+    /// The root and a board at (100, 50) holding a union of two rects,
+    /// side by side at local (10, 10) and (40, 10), 20 x 20.
+    fn bool_state() -> (State, Uuid, Uuid) {
+        let mut state = State::new();
+        state.init_shapes_pool(5);
+        let [board, union, left, right] = [
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
+        state
+            .shapes
+            .add_shape(Uuid::nil())
+            .set_shape_type(Type::Frame(Frame::default()));
+        add_shape(
+            &mut state,
+            board,
+            Uuid::nil(),
+            true,
+            (100.0, 50.0, 200.0, 100.0),
+        );
+        add_shape(&mut state, union, board, false, (10.0, 10.0, 50.0, 20.0));
+        add_shape(&mut state, left, union, false, (10.0, 10.0, 20.0, 20.0));
+        add_shape(&mut state, right, union, false, (40.0, 10.0, 20.0, 20.0));
+        for id in [left, right] {
+            state
+                .shapes
+                .get_mut(&id)
+                .expect("operand")
+                .set_shape_type(Type::Rect(Default::default()));
+        }
+        state
+            .shapes
+            .get_mut(&union)
+            .expect("union")
+            .set_shape_type(Type::Bool(Bool::default()));
+        state.set_board_space(true);
+        (state, union, right)
+    }
+
+    fn bool_path(state: &State, id: &Uuid) -> Path {
+        match &state.shapes.get(id).expect("bool").shape_type {
+            Type::Bool(bool_data) => bool_data.path.clone(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn moving_an_operand_of_a_bool_in_a_board_moves_the_bool_path() {
+        let (mut state, union, right) = bool_state();
+        state
+            .shapes
+            .set_modifiers(HashMap::from([(right, Matrix::translate((40.0, 0.0)))]));
+        // The bool path stays in the board: the right rect ends at 100.
+        let path = bool_path(&state, &union);
+        assert!(rect_close(
+            path.bounds().to_rect(),
+            Rect::from_ltrb(10.0, 10.0, 100.0, 30.0)
+        ));
+    }
+
+    #[test]
+    fn a_bool_built_on_the_page_lands_where_its_operands_do() {
+        let (state, union, right) = bool_state();
+        let path = crate::math::bools::bool_from_shapes(
+            crate::shapes::BoolType::Union,
+            &[right],
+            &state.shapes,
+            None,
+        );
+        assert!(rect_close(
+            path.bounds().to_rect(),
+            Rect::from_ltrb(140.0, 60.0, 160.0, 80.0)
+        ));
+        let local = crate::math::bools::bool_from_shapes(
+            crate::shapes::BoolType::Union,
+            &[right],
+            &state.shapes,
+            state.shapes.get(&union).expect("union").board_matrix,
+        );
+        assert!(rect_close(
+            local.bounds().to_rect(),
+            Rect::from_ltrb(40.0, 10.0, 60.0, 30.0)
+        ));
     }
 }

@@ -6,7 +6,8 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::render::per_side_stroke_outline;
-use crate::shapes::{stroke_to_path, Path, Segment, Stroke, ToPath, Type};
+use crate::shapes::{stroke_to_path, Path, Segment, Shape, Stroke, ToPath, Type};
+use crate::state::ShapesPoolRef;
 use crate::{mem, with_current_shape, with_current_shape_mut};
 
 const RAW_SEGMENT_DATA_SIZE: usize = size_of::<RawSegmentData>();
@@ -246,48 +247,50 @@ pub extern "C" fn convert_stroke_to_path(stroke_index: i32) -> *mut u8 {
     let mut result = Vec::<RawSegmentData>::default();
     let mut even_odd = false;
     with_current_shape!(state, |shape: &Shape| {
-        let idx = stroke_index as usize;
-        if let Some(stroke) = shape.strokes.get(idx) {
-            let per_side = stroke
-                .per_side_widths()
-                .filter(|_| matches!(shape.shape_type, Type::Rect(_) | Type::Frame(_)));
-
-            let path = match per_side {
-                Some(widths) => {
-                    let outline = per_side_stroke_outline(
-                        stroke,
-                        &shape.selrect,
-                        &shape.shape_type.corners(),
-                        widths,
-                        Stroke::per_side_profile(shape.visible_strokes()),
-                    );
-                    Some(Path::from_skia_path_accurate(
-                        outline.make_transform(&shape.centered_transform()),
-                    ))
-                }
-                None => stroke_to_path(
-                    stroke,
-                    &shape.to_path(&state.shapes),
-                    shape.to_path_transform().as_ref(),
-                    &shape.selrect,
-                    shape.svg_attrs.as_ref(),
-                    false,
-                ),
-            };
-
-            if let Some(path) = path {
-                even_odd = path.is_even_odd();
-                result = path
-                    .segments()
-                    .iter()
-                    .copied()
-                    .map(RawSegmentData::from_segment)
-                    .collect();
-            }
+        if let Some(path) = stroke_path(shape, stroke_index as usize, &state.shapes) {
+            even_odd = path.is_even_odd();
+            result = path
+                .segments()
+                .iter()
+                .copied()
+                .map(RawSegmentData::from_segment)
+                .collect();
         }
     });
 
     mem::write_vec_with_header(even_odd as u32, result)
+}
+
+/// The outline of the stroke at `index` of `shape` as a filled path, in
+/// the space the shape is stored in.
+fn stroke_path(shape: &Shape, index: usize, shapes: ShapesPoolRef) -> Option<Path> {
+    let stroke = shape.strokes.get(index)?;
+    let per_side = stroke
+        .per_side_widths()
+        .filter(|_| matches!(shape.shape_type, Type::Rect(_) | Type::Frame(_)));
+
+    match per_side {
+        Some(widths) => {
+            let outline = per_side_stroke_outline(
+                stroke,
+                &shape.selrect,
+                &shape.shape_type.corners(),
+                widths,
+                Stroke::per_side_profile(shape.visible_strokes()),
+            );
+            Some(Path::from_skia_path_accurate(
+                outline.make_transform(&shape.local_centered_transform()),
+            ))
+        }
+        None => stroke_to_path(
+            stroke,
+            &shape.to_path(shapes),
+            shape.to_path_transform().as_ref(),
+            &shape.selrect,
+            shape.svg_attrs.as_ref(),
+            false,
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -349,5 +352,33 @@ mod tests {
         let segment = Segment::from(raw_segment);
 
         assert_eq!(segment, Segment::Close);
+    }
+
+    #[test]
+    fn the_stroke_path_of_a_shape_in_a_board_is_in_its_stored_space() {
+        use crate::state::ShapesPool;
+        use crate::uuid::Uuid;
+        use skia_safe::Matrix;
+
+        let pool = ShapesPool::new();
+        let mut shape = Shape::new(Uuid::new_v4());
+        shape.set_shape_type(Type::Rect(Default::default()));
+        shape.set_selrect(10.0, 20.0, 60.0, 50.0);
+        let mut stroke = Stroke::new_inner_stroke(
+            2.0,
+            crate::shapes::StrokeStyle::Solid,
+            None,
+            None,
+            None,
+            None,
+        );
+        stroke.widths = Some([1.0, 2.0, 3.0, 4.0]);
+        shape.add_stroke(stroke);
+        let on_page = stroke_path(&shape, 0, &pool).expect("stroke path");
+
+        shape.set_board_matrix(Some(Matrix::translate((100.0, 50.0))));
+        let in_board = stroke_path(&shape, 0, &pool).expect("stroke path");
+
+        assert_eq!(in_board.bounds(), on_page.bounds());
     }
 }

@@ -1,8 +1,8 @@
 use crate::math::{Matrix, Point, Rect};
 
 use crate::shapes::{
-    arrow_cap_path, merge_fills, square_cap_path, triangle_cap_path, Corners, Fill, ImageFill,
-    Path, Shape, Side, Stroke, StrokeCap, StrokeKind, StrokeStyle, SvgAttrs, Type,
+    arrow_cap_path, fitted_rrect, merge_fills, square_cap_path, triangle_cap_path, Corners, Fill,
+    ImageFill, Path, Shape, Side, Stroke, StrokeCap, StrokeKind, StrokeStyle, SvgAttrs, Type,
 };
 use skia_safe::{self as skia, ImageFilter, RRect};
 
@@ -20,12 +20,13 @@ pub(super) fn draw_stroke_on_rect(
     corners: &Option<Corners>,
     paint: &skia::Paint,
     scale: f32,
+    snap_offset: Point,
     shadow: Option<&ImageFilter>,
     blur: Option<&ImageFilter>,
     miter: Option<[f32; 4]>,
     antialias: bool,
 ) {
-    let stroke_rect = stroke.aligned_rect(rect, scale);
+    let stroke_rect = stroke.aligned_rect(rect, scale, snap_offset);
     let mut paint = paint.clone();
 
     // Apply both blur and shadow filters if present, composing them if necessary.
@@ -41,15 +42,13 @@ pub(super) fn draw_stroke_on_rect(
     }
 
     // Radii as Skia fits them to the shape, so the stroke follows the fill.
-    let shape_radii = corners.map(|radii| *RRect::new_rect_radii(*rect, &radii).radii_ref());
+    let shape_radii = corners.map(|radii| fitted_radii(rect, &radii));
 
     // By default just draw the rect. Only dotted inner/outer strokes need
     // clipping to prevent the dotted pattern from appearing in wrong areas.
     let draw_stroke = || match &shape_radii {
         Some(radii) => {
-            let radii = stroke.outer_corners(radii);
-            let rrect = RRect::new_rect_radii(stroke_rect, &radii);
-            canvas.draw_rrect(rrect, &paint);
+            canvas.draw_rrect(stroke_rrect(stroke, stroke_rect, radii), &paint);
         }
         None => {
             canvas.draw_rect(stroke_rect, &paint);
@@ -66,7 +65,7 @@ pub(super) fn draw_stroke_on_rect(
         canvas.save_layer(&layer_rec);
         match corners {
             Some(radii) => {
-                let rrect = RRect::new_rect_radii(*rect, radii);
+                let rrect = fitted_rrect(*rect, radii);
                 canvas.clip_rrect(rrect, clip_op, antialias);
             }
             None => {
@@ -88,7 +87,7 @@ pub(super) fn draw_stroke_on_rect(
         canvas.save();
         match corners {
             Some(radii) => {
-                let rrect = RRect::new_rect_radii(*rect, radii);
+                let rrect = fitted_rrect(*rect, radii);
                 canvas.clip_rrect(rrect, skia::ClipOp::Intersect, antialias);
             }
             None => {
@@ -99,7 +98,7 @@ pub(super) fn draw_stroke_on_rect(
         inner_paint.set_stroke_width(stroke.width * 2.0);
         match corners {
             Some(radii) => {
-                let rrect = RRect::new_rect_radii(*rect, radii);
+                let rrect = fitted_rrect(*rect, radii);
                 canvas.draw_rrect(rrect, &inner_paint);
             }
             None => {
@@ -112,6 +111,17 @@ pub(super) fn draw_stroke_on_rect(
     }
 }
 
+/// `corners` as the shape with `rect` draws them.
+fn fitted_radii(rect: &Rect, corners: &Corners) -> Corners {
+    *fitted_rrect(*rect, corners).radii_ref()
+}
+
+/// The rrect a stroke draws along: the shape's radii moved out or in by
+/// the stroke, fitted to `stroke_rect`.
+fn stroke_rrect(stroke: &Stroke, stroke_rect: Rect, shape_radii: &Corners) -> RRect {
+    fitted_rrect(stroke_rect, &stroke.outer_corners(shape_radii))
+}
+
 /// Whether the inset radii clamp to zero or get rescaled by Skia to fit.
 fn inner_corners_collapse(stroke: &Stroke, rect: &Rect, radii: &Option<Corners>) -> bool {
     let Some(radii) = radii else {
@@ -121,7 +131,7 @@ fn inner_corners_collapse(stroke: &Stroke, rect: &Rect, radii: &Option<Corners>)
         return false;
     }
     let wanted = stroke.outer_corners(radii);
-    let inset = RRect::new_rect_radii(stroke.outer_rect(rect), &wanted);
+    let inset = fitted_rrect(stroke.outer_rect(rect), &wanted);
     radii
         .iter()
         .zip(wanted.iter().zip(inset.radii_ref()))
@@ -206,9 +216,9 @@ fn per_side_geometry(
                 inner_radii[i].x = shrink(inner_radii[i].x, dx * in_f);
                 inner_radii[i].y = shrink(inner_radii[i].y, dy * in_f);
             }
-            pb.add_rrect(RRect::new_rect_radii(outer, &outer_radii), None, None);
+            pb.add_rrect(fitted_rrect(outer, &outer_radii), None, None);
             if has_hole {
-                pb.add_rrect(RRect::new_rect_radii(inner, &inner_radii), None, None);
+                pb.add_rrect(fitted_rrect(inner, &inner_radii), None, None);
             }
             (Some(outer_radii), Some(inner_radii))
         }
@@ -548,11 +558,12 @@ pub(super) fn draw_stroke_on_circle(
     rect: &Rect,
     paint: &skia::Paint,
     scale: f32,
+    snap_offset: Point,
     shadow: Option<&ImageFilter>,
     blur: Option<&ImageFilter>,
     antialias: bool,
 ) {
-    let stroke_rect = stroke.aligned_rect(rect, scale);
+    let stroke_rect = stroke.aligned_rect(rect, scale, snap_offset);
     let mut paint = paint.clone();
 
     // Apply both blur and shadow filters if present, composing them if necessary.
@@ -847,6 +858,7 @@ fn draw_image_stroke_in_container(
     let size = image.dimensions();
     let canvas = render_state.surfaces.canvas_and_mark_dirty(surface_id);
     let container = &shape.selrect;
+    let snap_offset = shape.pixel_snap_offset();
     let path_transform = shape.to_path_transform();
     let svg_attrs = shape.svg_attrs.as_ref();
 
@@ -863,7 +875,7 @@ fn draw_image_stroke_in_container(
 
     // Draw the stroke based on the shape type, we are using this stroke as
     // a "selector" of the area of the image we want to show.
-    let outer_rect = stroke.aligned_rect(container, scale);
+    let outer_rect = stroke.aligned_rect(container, scale, snap_offset);
 
     match &shape.shape_type {
         shape_type @ (Type::Rect(_) | Type::Frame(_)) => {
@@ -875,6 +887,7 @@ fn draw_image_stroke_in_container(
                 &shape_type.corners(),
                 &paint,
                 scale,
+                snap_offset,
                 None,
                 None,
                 Stroke::per_side_profile(shape.visible_strokes()),
@@ -884,7 +897,15 @@ fn draw_image_stroke_in_container(
         Type::Circle => {
             let paint = stroke.to_paint(&outer_rect, svg_attrs, antialias);
             draw_stroke_on_circle(
-                canvas, stroke, container, &paint, scale, None, None, antialias,
+                canvas,
+                stroke,
+                container,
+                &paint,
+                scale,
+                snap_offset,
+                None,
+                None,
+                antialias,
             );
         }
 
@@ -1195,6 +1216,7 @@ fn render_merged(
                 &shape_type.corners(),
                 &paint,
                 scale,
+                shape.pixel_snap_offset(),
                 None,
                 blur_filter.as_ref(),
                 Stroke::per_side_profile(shape.visible_strokes()),
@@ -1210,6 +1232,7 @@ fn render_merged(
                 &selrect,
                 &paint,
                 scale,
+                shape.pixel_snap_offset(),
                 None,
                 blur_filter.as_ref(),
                 antialias,
@@ -1357,6 +1380,7 @@ fn render_single_internal(
                     &shape_type.corners(),
                     &paint,
                     scale,
+                    shape.pixel_snap_offset(),
                     shadow,
                     blur.as_ref(),
                     Stroke::per_side_profile(shape.visible_strokes()),
@@ -1371,6 +1395,7 @@ fn render_single_internal(
                     &selrect,
                     &paint,
                     scale,
+                    shape.pixel_snap_offset(),
                     shadow,
                     blur.as_ref(),
                     antialias,
@@ -1593,6 +1618,22 @@ mod per_side_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shapes::make_corners;
+
+    #[test]
+    fn a_thin_stroke_on_a_pill_in_board_space_draws_a_simple_rrect() {
+        // A pill of the mem_benchmark file, as its board stores it: Skia
+        // alone fits its radii unequal by an ulp, and strokes the complex
+        // rrect that makes with a third of the ink the page draws.
+        let rect = Rect::from_ltrb(275.99985, 4.000338, 399.99982, 35.999634);
+        let corners = make_corners((999., 999., 999., 999.)).unwrap();
+        let stroke = Stroke::new_inner_stroke(1., StrokeStyle::Solid, None, None, None, None);
+        let stroke_rect = stroke.aligned_rect(&rect, 0.066, Point::new(0., 0.));
+
+        let shape_radii = fitted_radii(&rect, &corners);
+        assert!(stroke_rrect(&stroke, stroke_rect, &shape_radii).is_simple());
+        assert!(!inner_corners_collapse(&stroke, &rect, &Some(shape_radii)));
+    }
 
     #[test]
     fn per_side_stroke_is_an_evenodd_band() {

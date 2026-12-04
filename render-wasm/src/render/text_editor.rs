@@ -78,7 +78,7 @@ fn render_cursor(
         paint.set_color(editor_state.theme.cursor_color);
     }
 
-    let shape_matrix = shape.get_matrix();
+    let shape_matrix = shape.get_page_matrix();
     canvas.save();
     canvas.concat(&shape_matrix);
     canvas.draw_rect(cursor_rect, &paint);
@@ -103,7 +103,7 @@ fn render_selection(
     paint.set_color(editor_state.theme.selection_color);
     paint.set_anti_alias(true);
 
-    let shape_matrix = shape.get_matrix();
+    let shape_matrix = shape.get_page_matrix();
     canvas.save();
     canvas.concat(&shape_matrix);
     for rect in rects {

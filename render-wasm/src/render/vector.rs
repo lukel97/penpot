@@ -1,12 +1,12 @@
 use std::borrow::Cow;
 
-use skia_safe::{self as skia, Canvas, Matrix, Paint, RRect};
+use skia_safe::{self as skia, Canvas, Matrix, Paint};
 
 use crate::error::Result;
 use crate::shapes::{
-    circle_segments_local, has_only_image_fills, merge_fills, radius_to_sigma, rect_segments_local,
-    stroke_to_path, BlurType, Fill, Frame, Path, Rect, Shape, SolidColor, Stroke, StrokeKind,
-    StrokeStyle, Type,
+    circle_segments_local, fitted_rrect, has_only_image_fills, merge_fills, radius_to_sigma,
+    rect_segments_local, stroke_to_path, BlurType, Fill, Frame, Path, Rect, Shape, SolidColor,
+    Stroke, StrokeKind, StrokeStyle, Type,
 };
 use crate::state::ShapesPoolRef;
 use crate::uuid::Uuid;
@@ -1532,6 +1532,7 @@ pub(super) fn paint_svg_stroke_silhouette(
             &corners,
             &paint,
             scale,
+            shape.pixel_snap_offset(),
             None,
             None,
             Stroke::per_side_profile(shape.visible_strokes()),
@@ -1588,6 +1589,7 @@ fn draw_stroke_geometry(canvas: &Canvas, scale: f32, shape: &Shape, stroke: &Str
                 &corners,
                 &paint,
                 scale,
+                shape.pixel_snap_offset(),
                 None,
                 None,
                 Stroke::per_side_profile(shape.visible_strokes()),
@@ -1606,6 +1608,7 @@ fn draw_stroke_geometry(canvas: &Canvas, scale: f32, shape: &Shape, stroke: &Str
                 &shape.selrect,
                 &paint,
                 scale,
+                shape.pixel_snap_offset(),
                 None,
                 None,
                 true,
@@ -1722,7 +1725,7 @@ pub(super) fn draw_shape_geometry(canvas: &Canvas, shape: &Shape, paint: &Paint)
     match &shape.shape_type {
         Type::Rect(_) | Type::Frame(_) => {
             if let Some(corners) = shape.shape_type.corners() {
-                let rrect = RRect::new_rect_radii(shape.selrect, &corners);
+                let rrect = fitted_rrect(shape.selrect, &corners);
                 canvas.draw_rrect(rrect, paint);
             } else {
                 canvas.draw_rect(shape.selrect, paint);
@@ -1749,7 +1752,7 @@ fn clip_to_frame_content(canvas: &Canvas, shape: &Shape, scale: f32) {
     rect.outset((outset, outset));
     match shape.shape_type.corners() {
         Some(corners) => {
-            let rrect = RRect::new_rect_radii(rect, &corners);
+            let rrect = fitted_rrect(rect, &corners);
             canvas.clip_rrect(rrect, skia::ClipOp::Intersect, false);
         }
         None => {
@@ -1769,7 +1772,7 @@ fn clip_to_shape(canvas: &Canvas, shape: &Shape, antialias: bool) {
             corners: Some(corners),
             ..
         }) => {
-            let rrect = RRect::new_rect_radii(*container, corners);
+            let rrect = fitted_rrect(*container, corners);
             canvas.clip_rrect(rrect, skia::ClipOp::Intersect, antialias);
         }
         Type::Rect(_) | Type::Frame(_) => {
