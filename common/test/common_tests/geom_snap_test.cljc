@@ -6,11 +6,13 @@
 
 (ns common-tests.geom-snap-test
   (:require
+   [app.common.geom.board-space :as gbs]
    [app.common.geom.matrix :as gmt]
    [app.common.geom.point :as gpt]
    [app.common.geom.rect :as grc]
    [app.common.geom.snap :as gsn]
    [app.common.math :as mth]
+   [app.common.types.shape :as cts]
    [clojure.test :as t]))
 
 (t/deftest rect->snap-points-test
@@ -53,6 +55,15 @@
       (t/is (set? snap-pts))
       ;; At minimum, 4 corner points + 1 center = 5
       (t/is (>= (count snap-pts) 5)))))
+
+(t/deftest moved-snap-points-are-those-of-the-moved-shape
+  (doseq [type [:rect :frame]]
+    (let [shape (cts/setup-shape {:type type :x 10.3 :y 20.7 :width 100 :height 50})
+          mtx   (gmt/translate-matrix 1234.567 -89.01)
+          moved (gbs/transform-geometry shape mtx)]
+      (t/is (= (gsn/shape->snap-points moved)
+               (gsn/shape->snap-points shape 1234.567 -89.01))
+            (name type)))))
 
 (t/deftest guide->snap-points-test
   (t/testing "Guide on x-axis returns point at position"

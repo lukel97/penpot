@@ -362,6 +362,45 @@
     :else
     (affine-shape shape mtx)))
 
+(defn transform-box
+  "`shape` with its box, `:selrect` and `:points`, mapped with `mtx` as
+  `transform-geometry` maps them, when `mtx` is a translation, and the
+  rest kept as it is. Otherwise its whole geometry is mapped. Cheaper
+  than `transform-geometry` for readers of the box and the labels
+  alone, such as snapping."
+  [shape mtx]
+  (cond
+    (or (nil? shape) (identity-matrix? mtx))
+    shape
+
+    (not (valid-geometry? shape))
+    shape
+
+    (translation-only? mtx)
+    (let [dx     (dm/get-prop mtx :e)
+          dy     (dm/get-prop mtx :f)
+          points (dm/get-prop shape :points)]
+      (cond-> (assoc shape :selrect (translate-rect (dm/get-prop shape :selrect) dx dy))
+        (sequential? points)
+        (assoc :points (map-points #(translate-point % dx dy) points))))
+
+    :else
+    (affine-shape shape mtx)))
+
+(defn transform-rect
+  "`rect` mapped with `mtx`: moved when `mtx` is a translation, and
+  otherwise the box of its mapped corners."
+  [rect mtx]
+  (cond
+    (identity-matrix? mtx)
+    rect
+
+    (translation-only? mtx)
+    (translate-rect rect (dm/get-prop mtx :e) (dm/get-prop mtx :f))
+
+    :else
+    (grc/points->rect (map-points #(transform-point % mtx) (grc/rect->points rect)))))
+
 ;; --- Page geometry of board-space shapes
 
 (defn shape->page

@@ -189,3 +189,27 @@
         after  (dissoc before (:top ids))
         result (cfbs/write-back-objects stored before after)]
     (t/is (not (contains? result (:top ids))))))
+
+(t/deftest world-matrices-give-the-page-geometry-of-each-space
+  (let [page-objects (page-space-objects)
+        objects      (cfbs/objects->board-space page-objects)
+        world        (cfbs/world-matrices objects)]
+    (t/is (nil? (world uuid/zero)))
+    (t/is (shape-close? (get page-objects (:in-nested ids))
+                        (gbs/transform-geometry (get objects (:in-nested ids)) (world (:nested ids)))))
+    (t/is (gmt/close? (gbs/get-frame-world-matrix objects (:board ids))
+                      (world (:board ids))))))
+
+(t/deftest page-changed-ids-add-the-contents-of-a-moved-board
+  (let [before (cfbs/objects->board-space (page-space-objects))
+        after  (-> before
+                   (update (:board ids) gbs/transform-geometry (gmt/translate-matrix 5 0))
+                   (assoc-in [(:other ids) :name] "Renamed"))]
+    (t/is (= #{(:board ids) (:in-board ids) (:nested ids) (:in-nested ids) (:other ids)}
+             (cfbs/page-changed-ids before after [(:board ids) (:other ids)])))))
+
+(t/deftest page-changed-ids-keep-the-contents-of-a-renamed-board
+  (let [before (cfbs/objects->board-space (page-space-objects))
+        after  (assoc-in before [(:board ids) :name] "Renamed")]
+    (t/is (= #{(:board ids)}
+             (cfbs/page-changed-ids before after [(:board ids)])))))

@@ -9,6 +9,7 @@
    [app.common.geom.board-space :as gbs]
    [app.common.geom.matrix :as gmt]
    [app.common.geom.point :as gpt]
+   [app.common.geom.rect :as grc]
    [app.common.math :as mth]
    [app.common.types.path :as path]
    [app.common.types.shape :as cts]
@@ -238,3 +239,28 @@
     (t/is (contains? page :x))
     (t/is (nil? (:x page)))
     (t/is (nil? (:y page)))))
+
+(t/deftest the-box-of-a-moved-shape-matches-its-moved-geometry
+  (let [rect  (make-rect (uuid/next) (uuid/next) 10 20 30 40)
+        mtx   (gmt/translate-matrix 100.25 -7.5)
+        box   (gbs/transform-box rect mtx)
+        moved (gbs/transform-geometry rect mtx)]
+    (t/is (= (:selrect moved) (:selrect box)))
+    (t/is (= (:points moved) (:points box)))
+    ;; The rest is left as stored
+    (t/is (= (:x rect) (:x box)))))
+
+(t/deftest the-box-of-a-turned-shape-is-its-whole-geometry
+  (let [rect (make-rect (uuid/next) (uuid/next) 10 20 30 40)
+        mtx  (gmt/rotate-matrix 30)]
+    (t/is (= (gbs/transform-geometry rect mtx) (gbs/transform-box rect mtx)))))
+
+(t/deftest a-rect-maps-to-the-box-of-its-corners
+  (let [rect   (grc/make-rect 0 0 10 10)
+        moved  (gbs/transform-rect rect (gmt/translate-matrix 5 6))
+        turned (gbs/transform-rect rect (gmt/rotate-matrix 90))]
+    (t/is (= [5.0 6.0 10.0 10.0] (mapv #(double (get moved %)) [:x :y :width :height])))
+    (t/is (close? -10 (:x turned)))
+    (t/is (close? 0 (:y turned)))
+    (t/is (close? 10 (:width turned)))
+    (t/is (close? 10 (:height turned)))))

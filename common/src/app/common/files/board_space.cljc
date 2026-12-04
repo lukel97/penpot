@@ -130,6 +130,16 @@
                                               (frame-world objects cache parent (inc depth)))
                                             (gbs/space-matrix frame)))))))))
 
+(defn world-matrices
+  "A function from a frame id to the world matrix of its space in
+  board-space `objects`, nil for the identity (see
+  `gbs/get-frame-world-matrix`). It keeps the matrices it computes, so
+  it serves one version of `objects`."
+  [objects]
+  (let [cache (frame-cache)]
+    (fn [frame-id]
+      (frame-world objects cache frame-id 0))))
+
 (defn objects->page-space
   "Converts board-space `objects` to page space."
   [objects]
@@ -225,6 +235,18 @@
             (into-descendants objects (conj result child-id) child-id))
           result
           (dm/get-prop (get objects id) :shapes)))
+
+(defn page-changed-ids
+  "`ids`, the shapes that differ between board-space objects `before`
+  and `after`, with the descendants of the boards among them whose
+  space changed: the shapes whose page geometry may differ."
+  [before after ids]
+  (reduce (fn [result id]
+            (if (board-moved? (get before id) (get after id))
+              (into-descendants after result id)
+              result))
+          (set ids)
+          ids))
 
 (defn write-back-objects
   "Page-space `stored` objects updated with the changes that took their

@@ -6,9 +6,13 @@
 
 (ns frontend-tests.worker.index-test
   (:require
+   [app.common.files.board-space :as cfbs]
    [app.common.files.builder :as fb]
    [app.common.files.changes :as ch]
+   [app.common.geom.matrix :as gmt]
    [app.common.geom.rect :as grc]
+   [app.common.geom.shapes :as gsh]
+   [app.common.types.modifiers :as ctm]
    [app.common.types.shape :as cts]
    [app.common.uuid :as uuid]
    [app.worker.impl :as impl]
@@ -158,3 +162,135 @@
     (let [before (get-in @idx/state [:pages-index page-id])]
       (update-index page-id [{:type :unknown-change :id shape-id :page-id page-id}])
       (t/is (= before (get-in @idx/state [:pages-index page-id]))))))
+
+(defn- board-space-page
+  "A page with a board at (100, 100) holding a rect at (10, 10) in the
+  board's space."
+  [board-id rect-id]
+  (let [board (assoc (cts/setup-shape {:id board-id :type :frame :name "Board"
+                                       :frame-id uuid/zero :parent-id uuid/zero
+                                       :x 100 :y 100 :width 200 :height 200})
+                     :shapes [rect-id])
+        rect  (cts/setup-shape {:id rect-id :type :rect :name "Rect"
+                                :frame-id board-id :parent-id board-id
+                                :x 10 :y 10 :width 20 :height 20})
+        page  (make-page "Page 1")]
+    (-> page
+        (update-in [:objects uuid/zero :shapes] conj board-id)
+        (update :objects assoc board-id board rect-id rect))))
+
+(defn- query-selection
+  [page-id rect]
+  (set (impl/handler {:cmd :index/query-selection :page-id page-id :rect rect})))
+
+(t/deftest board-space-pages-index-page-geometry
+  (let [board-id (uuid/next)
+        rect-id  (uuid/next)
+        page     (board-space-page board-id rect-id)]
+    (impl/handler {:cmd :index/initialize :page page :board-space? true})
+    (t/is (contains? (query-selection (:id page) (grc/make-rect 105 105 30 30)) rect-id))
+    (t/is (not (contains? (query-selection (:id page) (grc/make-rect 5 5 30 30)) rect-id)))))
+
+(t/deftest board-space-index-moves-board-contents-with-the-board
+  (let [board-id (uuid/next)
+        rect-id  (uuid/next)
+        page     (board-space-page board-id rect-id)
+        page-id  (:id page)
+        moved    (-> (get-in page [:objects board-id])
+                     (gsh/apply-transform (gmt/translate-matrix 500 0)))]
+    (impl/handler {:cmd :index/initialize :page page :board-space? true})
+    (update-index page-id [{:type :mod-obj :id board-id :page-id page-id
+                            :operations (for [attr [:x :y :selrect :points]]
+                                          {:type :set :attr attr :val (get moved attr)})}])
+    (t/is (contains? (query-selection page-id (grc/make-rect 605 105 30 30)) rect-id))
+    (t/is (not (contains? (query-selection page-id (grc/make-rect 105 105 30 30)) rect-id)))))
+
+;; --- Board-space indexes read the same page as page-space ones
+
+(def ^:private sample-ids
+  {:board (uuid/next) :in-board (uuid/next) :text (uuid/next)
+   :nested (uuid/next) :in-nested (uuid/next) :top (uuid/next)
+   :guide (uuid/next)})
+
+(defn- sample-shape
+  [label type parent-label x y w h & {:as attrs}]
+  (let [parent-id (if parent-label (get sample-ids parent-label) uuid/zero)]
+    (merge (cts/setup-shape {:id (get sample-ids label) :type type :name (name label)
+                             :frame-id parent-id :parent-id parent-id
+                             :x x :y y :width w :height h})
+           attrs)))
+
+(defn- rotate-shape
+  [shape angle]
+  (gsh/transform-shape shape (ctm/rotation-modifiers shape (gsh/shape->center shape) angle)))
+
+(defn- sample-board-space-page
+  "A board-space page: a rotated board holding a rect, a text and a
+  nested board with a grid, a guide and a rect, and a rect on the root."
+  []
+  (let [{:keys [board in-board text nested in-nested top guide]} sample-ids
+        page    (make-page "Board space")
+        objects {board     (-> (sample-shape :board :frame nil 100 100 400 300
+                                             :shapes [in-board text nested])
+                               (rotate-shape 30))
+                 in-board  (sample-shape :in-board :rect :board 120 130 50 20)
+                 text      (sample-shape :text :text :board 300 150 80 20
+                                         :position-data [{:x 300 :y 170 :width 60 :height 20
+                                                          :text "Text"}])
+                 nested    (sample-shape :nested :frame :board 250 200 120 80
+                                         :shapes [in-nested]
+                                         :grids [{:type :square :display true
+                                                  :params {:size 20}}])
+                 in-nested (sample-shape :in-nested :rect :nested 260 210 20 20)
+                 top       (sample-shape :top :rect nil 600 50 30 30)}]
+    (-> page
+        (update-in [:objects uuid/zero :shapes] into [board top])
+        (update :objects merge objects)
+        (update :objects cfbs/objects->board-space)
+        (assoc :guides {guide {:id guide :axis :x :position 280 :frame-id nested}}))))
+
+(defn- indexes-of
+  "The snap points and the selection answers of the indexes of `page`."
+  [page board-space?]
+  (reset! idx/state {:pages-index {}})
+  (impl/handler {:cmd :index/initialize :page page :board-space? board-space?})
+  (let [page-id (:id page)]
+    {:snap      (update-vals (get-in @idx/state [::idx/snap page-id]) :objects-data)
+     :selection (into {}
+                      (for [x (range -100 1000 60)
+                            y (range -100 800 60)
+                            :let [rect (grc/make-rect x y 70 70)]]
+                        [[x y] (set (impl/handler {:cmd :index/query-selection :page-id page-id
+                                                   :rect rect :include-frames? true}))]))}))
+
+(t/deftest board-space-indexes-match-the-page-space-ones
+  (let [page      (sample-board-space-page)
+        reference (update page :objects cfbs/objects->page-space)
+        result    (indexes-of page true)
+        expected  (indexes-of reference false)]
+    (t/is (= (:snap expected) (:snap result)))
+    (t/is (= (:selection expected) (:selection result)))
+    ;; The sample is found where its page geometry is
+    (t/is (some seq (vals (:selection result))))))
+
+(t/deftest an-updated-board-space-index-matches-a-new-one
+  (let [page      (sample-board-space-page)
+        page-id   (:id page)
+        board-id  (:board sample-ids)
+        moved     (-> (get-in page [:objects board-id])
+                      (gsh/apply-transform (gmt/translate-matrix 70 -40)))
+        changes   [{:type :mod-obj :id board-id :page-id page-id
+                    :operations (for [attr [:x :y :selrect :points]]
+                                  {:type :set :attr attr :val (get moved attr)})}]
+        expected  (indexes-of (assoc-in page [:objects board-id] moved) true)]
+    (reset! idx/state {:pages-index {}})
+    (impl/handler {:cmd :index/initialize :page page :board-space? true})
+    (update-index page-id changes)
+    (let [snap      (update-vals (get-in @idx/state [::idx/snap page-id]) :objects-data)
+          selection (into {}
+                          (for [[[x y] _] (:selection expected)]
+                            [[x y] (set (impl/handler {:cmd :index/query-selection :page-id page-id
+                                                       :rect (grc/make-rect x y 70 70)
+                                                       :include-frames? true}))]))]
+      (t/is (= (:snap expected) snap))
+      (t/is (= (:selection expected) selection)))))

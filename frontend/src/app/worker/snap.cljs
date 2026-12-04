@@ -10,8 +10,10 @@
    https://en.wikipedia.org/wiki/Range_tree"
   (:require
    [app.common.data :as d]
+   [app.common.data.macros :as dm]
    [app.common.files.helpers :as cfh]
    [app.common.files.page-diff :as diff]
+   [app.common.geom.board-space :as gbs]
    [app.common.geom.grid :as gg]
    [app.common.geom.snap :as snap]
    [app.common.types.shape-tree :as ctst]
@@ -71,18 +73,20 @@
            (mapv grid->snap)))))
 
 (defn- add-frame
-  [objects page-data frame]
+  [space objects page-data frame]
   (let [frame-id    (:id frame)
         parent-id   (:parent-id frame)
 
         frame-data  (if (:blocked frame)
                       []
-                      (->> (snap/shape->snap-points frame)
+                      (->> ((:snap-points space) frame)
                            (mapv #(array-map :type :shape
                                              :id frame-id
                                              :pt %))))
-        grid-x-data (get-grids-snap-points frame :x)
-        grid-y-data (get-grids-snap-points frame :y)]
+        grid-frame  (when (d/not-empty? (:grids frame))
+                      ((:grid-frame space) frame))
+        grid-x-data (if (some? grid-frame) (get-grids-snap-points grid-frame :x) [])
+        grid-y-data (if (some? grid-frame) (get-grids-snap-points grid-frame :y) [])]
 
     (cond-> page-data
       (and (not (ctl/any-layout-descent? objects frame))
@@ -102,11 +106,11 @@
        (update-in [frame-id :y] (make-insert-tree-data (d/concat-vec frame-data grid-y-data) :y))))))
 
 (defn- add-shape
-  [objects page-data shape]
+  [space objects page-data shape]
   (let [frame-id    (:frame-id shape)
         snap-points (if (:blocked shape)
                       []
-                      (snap/shape->snap-points shape))
+                      ((:snap-points space) shape))
         shape-data  (->> snap-points
                          (mapv #(array-map
                                  :type :shape
@@ -121,9 +125,9 @@
           (update-in [frame-id :y] (make-insert-tree-data shape-data :y))))))
 
 (defn- add-guide
-  [objects page-data guide]
+  [space objects page-data guide]
 
-  (let [frame (get objects (:frame-id guide))
+  (let [frame ((:page-frame space) (:frame-id guide))
         guide-data (->> (snap/guide->snap-points guide frame)
                         (mapv #(array-map
                                 :type :guide
@@ -179,7 +183,7 @@
           (update-in [:guides (:axis guide)] (make-delete-tree-data guide-data (:axis guide)))))))
 
 (defn- update-frame
-  [objects page-data [_ new-frame]]
+  [space objects page-data [_ new-frame]]
   (let [frame-id (:id new-frame)
         root-data (get-in page-data [uuid/zero :objects-data frame-id])
         frame-data (get-in page-data [frame-id :objects-data frame-id])]
@@ -188,19 +192,113 @@
       (update-in $ [uuid/zero :y] (make-delete-tree-data root-data :y))
       (update-in $ [frame-id :x]  (make-delete-tree-data frame-data :x))
       (update-in $ [frame-id :y]  (make-delete-tree-data frame-data :y))
-      (add-frame objects $ new-frame))))
+      (add-frame space objects $ new-frame))))
 
 (defn- update-shape
-  [objects page-data [old-shape new-shape]]
+  [space objects page-data [old-shape new-shape]]
   (as-> page-data $
     (remove-shape $ old-shape)
-    (add-shape objects $ new-shape)))
+    (add-shape space objects $ new-shape)))
 
 (defn- update-guide
-  [objects page-data [old-guide new-guide]]
+  [space objects page-data [old-guide new-guide]]
   (as-> page-data $
     (remove-guide $ old-guide)
-    (add-guide objects $ new-guide)))
+    (add-guide space objects $ new-guide)))
+
+;; How the index reads the shapes it is given: `:snap-points` gives the
+;; page snap points of a shape, `:grid-frame` the page geometry of a
+;; board with grids, and `:page-frame` the page geometry of the board of
+;; a frame id, which guides read.
+
+(defn- page-space
+  "Reads page-space shapes of `objects`."
+  [objects]
+  {:snap-points snap/shape->snap-points
+   :grid-frame  identity
+   :page-frame  #(get objects %)})
+
+(defn- to-page
+  "A function from a shape of board-space objects to the shape with its
+  page geometry. `world` gives the world matrix of a frame id (see
+  `cfbs/world-matrices`)."
+  [world]
+  #(gbs/transform-geometry % (world (dm/get-prop % :frame-id))))
+
+(defn- board-space
+  "Reads the shapes of board-space `objects` as stored. A shape whose
+  space is a translation on the page has its snap points moved, and is
+  not converted."
+  [objects world]
+  (let [to-page (to-page world)]
+    {:snap-points (fn [shape]
+                    (let [mtx (world (dm/get-prop shape :frame-id))]
+                      (cond
+                        (nil? mtx)
+                        (snap/shape->snap-points shape)
+
+                        (gbs/translation-only? mtx)
+                        (snap/shape->snap-points shape (dm/get-prop mtx :e) (dm/get-prop mtx :f))
+
+                        :else
+                        (snap/shape->snap-points (to-page shape)))))
+     :grid-frame  to-page
+     :page-frame  #(some-> (get objects %) to-page)}))
+
+(defn- page-box
+  "A function from a shape of board-space objects to the shape with the
+  page geometry snapping reads: its box, or its whole geometry for a
+  board with grids. `world` gives the world matrix of a frame id."
+  [world]
+  (fn [shape]
+    (let [mtx (world (dm/get-prop shape :frame-id))]
+      (if (and ^boolean (cfh/frame-shape? shape)
+               ^boolean (d/not-empty? (:grids shape)))
+        (gbs/transform-geometry shape mtx)
+        (gbs/transform-box shape mtx)))))
+
+(defn- page-data
+  "Snap data of the `frames`, `shapes` and `guides` of a page, read as
+  `space` says. `objects` holds the page tree."
+  [space objects frames shapes guides]
+  (as-> {} $
+    (add-root-frame $)
+    (reduce (partial add-frame space objects) $ frames)
+    (reduce (partial add-shape space objects) $ shapes)
+    (reduce (partial add-guide space objects) $ guides)))
+
+(defn- update-page-data
+  "`page-data` updated with the page `diff` (see
+  `diff/calculate-page-diff`), whose shapes are read as `space` says.
+  `objects` holds the new page tree."
+  [page-data diff space objects]
+  (let [{:keys [change-frame-shapes
+                change-frame-guides
+                removed-frames
+                removed-shapes
+                removed-guides
+                updated-frames
+                updated-shapes
+                updated-guides
+                new-frames
+                new-shapes
+                new-guides]}
+        diff]
+
+    (as-> page-data $
+      (reduce (partial update-shape space objects) $ change-frame-shapes)
+      (reduce remove-frame   $ removed-frames)
+      (reduce remove-shape   $ removed-shapes)
+      (reduce (partial update-frame space objects) $ updated-frames)
+      (reduce (partial update-shape space objects) $ updated-shapes)
+      (reduce (partial add-frame space objects)    $ new-frames)
+      (reduce (partial add-shape space objects)    $ new-shapes)
+
+      ;; Guides functions. Need objects to get its frame data
+      (reduce remove-guide                         $ removed-guides)
+      (reduce (partial update-guide space objects) $ change-frame-guides)
+      (reduce (partial update-guide space objects) $ updated-guides)
+      (reduce (partial add-guide space objects)    $ new-guides))))
 
 ;; PUBLIC API
 
@@ -212,18 +310,21 @@
 (defn add-page
   "Adds page information"
   [snap-data {:keys [objects guides] :as page}]
-  (let [frames     (ctst/get-frames objects)
-        shapes     (->> (vals (:objects page))
-                        (remove cfh/frame-shape?))
-        guides     (vals guides)
+  (let [frames (ctst/get-frames objects)
+        shapes (->> (vals objects)
+                    (remove cfh/frame-shape?))]
+    (assoc snap-data (:id page)
+           (page-data (page-space objects) objects frames shapes (vals guides)))))
 
-        page-data
-        (as-> {} $
-          (add-root-frame $)
-          (reduce (partial add-frame objects) $ frames)
-          (reduce (partial add-shape objects) $ shapes)
-          (reduce (partial add-guide objects) $ guides))]
-    (assoc snap-data (:id page) page-data)))
+(defn add-board-space-page
+  "Adds a page whose objects are in board space. `world` gives the world
+  matrix of a frame id (see `cfbs/world-matrices`)."
+  [snap-data {:keys [objects guides] :as page} world]
+  (let [frames (ctst/get-frames objects)
+        shapes (->> (vals objects)
+                    (remove cfh/frame-shape?))]
+    (assoc snap-data (:id page)
+           (page-data (board-space objects world) objects frames shapes (vals guides)))))
 
 (defn update-page
   "Updates a previously inserted page with new data. Only the objects in
@@ -231,40 +332,49 @@
   [snap-data old-page page object-ids]
 
   (if (contains? snap-data (:id page))
-    ;; Update page
-    (update snap-data (:id page)
-            (fn [page-data]
-              (let [{:keys [objects]} page
-                    {:keys [change-frame-shapes
-                            change-frame-guides
-                            removed-frames
-                            removed-shapes
-                            removed-guides
-                            updated-frames
-                            updated-shapes
-                            updated-guides
-                            new-frames
-                            new-shapes
-                            new-guides]}
-                    (diff/calculate-page-diff old-page page snap-attrs object-ids)]
-
-                (as-> page-data $
-                  (reduce (partial update-shape objects) $ change-frame-shapes)
-                  (reduce remove-frame   $ removed-frames)
-                  (reduce remove-shape   $ removed-shapes)
-                  (reduce (partial update-frame objects) $ updated-frames)
-                  (reduce (partial update-shape objects) $ updated-shapes)
-                  (reduce (partial add-frame objects)    $ new-frames)
-                  (reduce (partial add-shape objects)    $ new-shapes)
-
-                  ;; Guides functions. Need objects to get its frame data
-                  (reduce remove-guide                     $ removed-guides)
-                  (reduce (partial update-guide objects)   $ change-frame-guides)
-                  (reduce (partial update-guide objects)   $ updated-guides)
-                  (reduce (partial add-guide objects)      $ new-guides)))))
+    (update snap-data (:id page) update-page-data
+            (diff/calculate-page-diff old-page page snap-attrs object-ids)
+            (page-space (:objects page))
+            (:objects page))
 
     ;; Page doesn't exist, we create a new entry
     (add-page snap-data page)))
+
+(defn- page-boxes
+  "The shapes of `ids` in board-space `objects` with the page geometry
+  snapping reads."
+  [objects world ids]
+  (let [page-box (page-box world)]
+    (persistent!
+     (reduce (fn [result id]
+               (if-let [shape (get objects id)]
+                 (assoc! result id (page-box shape))
+                 result))
+             (transient {})
+             ids))))
+
+(defn update-board-space-page
+  "Updates a page whose objects are in board space. Only the objects in
+  `object-ids`, the shapes whose page geometry may have changed (see
+  `cfbs/page-changed-ids`), are checked for changes. `old-world` and
+  `world` give the world matrix of a frame id in `old-page` and `page`."
+  [snap-data old-page page old-world world object-ids]
+  (if (contains? snap-data (:id page))
+    (let [objects (:objects page)
+          to-page (to-page world)]
+      ;; The diff compares the page geometry of the shapes, which
+      ;; `page-box` gives them
+      (update snap-data (:id page) update-page-data
+              (diff/calculate-page-diff
+               (assoc old-page :objects (page-boxes (:objects old-page) old-world object-ids))
+               (assoc page :objects (page-boxes objects world object-ids))
+               snap-attrs
+               object-ids)
+              (assoc (page-space objects)
+                     :page-frame #(some-> (get objects %) to-page))
+              objects))
+
+    (add-board-space-page snap-data page world)))
 
 (defn query
   "Retrieve the shape data for the snaps in that range"
