@@ -272,6 +272,107 @@
       ;; rotation must not be negated when both axes are flipped
       (t/is (mth/close? 30 (:rotation result))))))
 
+(defn- turned-rect
+  "A rect turned 60 degrees about its centre, as a page-space turn
+  leaves it."
+  []
+  (let [rect (create-test-shape :rect {:x 10 :y 20 :width 40 :height 20})]
+    (gsh/transform-shape rect (ctm/rotation-modifiers rect (gsh/shape->center rect) 60))))
+
+(defn- labels
+  [shape]
+  (select-keys shape [:rotation :flip-x :flip-y]))
+
+(defn- check-transform-labels
+  "Checks that `gsh/apply-transform-labels` gives `shape` the labels
+  `gsh/apply-transform` gives it for `mtx`, and keeps its points."
+  [shape mtx]
+  (let [labeled (gsh/apply-transform-labels shape mtx)]
+    (t/is (= (labels (gsh/apply-transform shape mtx)) (labels labeled)))
+    (t/is (= (:points shape) (:points labeled)))))
+
+(t/deftest transform-labels-of-a-flip-on-y-are-those-of-apply-transform
+  ;; The flip turns the x side of the shape over: page space toggles
+  ;; flip-x and negates the rotation
+  (let [shape (turned-rect)
+        mtx   (gmt/scale-matrix (gpt/point 1 -1) (gsh/shape->center shape))]
+    (t/is (true? (:flip-x (gsh/apply-transform-labels shape mtx))))
+    (check-transform-labels shape mtx)))
+
+(t/deftest transform-labels-of-a-mirror-across-a-turned-axis-are-those-of-apply-transform
+  (let [shape  (turned-rect)
+        center (gsh/shape->center shape)
+        mtx    (-> (gmt/rotate-matrix 30 center)
+                   (gmt/multiply (gmt/scale-matrix (gpt/point 1 -1) center))
+                   (gmt/multiply (gmt/rotate-matrix -30 center)))]
+    (check-transform-labels shape mtx)))
+
+(t/deftest transform-labels-of-a-turn-past-a-quarter-turn-are-those-of-apply-transform
+  ;; Both sides turn over: both flips toggle and the rotation stays
+  (let [shape   (turned-rect)
+        mtx     (gmt/rotate-matrix 120 (gsh/shape->center shape))
+        labeled (gsh/apply-transform-labels shape mtx)]
+    (t/is (true? (:flip-x labeled)))
+    (t/is (true? (:flip-y labeled)))
+    (check-transform-labels shape mtx)))
+
+(t/deftest transform-labels-of-a-move-are-those-of-apply-transform
+  (let [shape (turned-rect)]
+    (t/is (identical? shape (gsh/apply-transform-labels shape (gmt/translate-matrix (gpt/point 5 -3)))))
+    (check-transform-labels shape (gmt/translate-matrix (gpt/point 5 -3)))))
+
+(defn- flipped-path
+  "A path flipped on x and edited: page space builds its points from its
+  transform and its flips, so they come in another order than the
+  transform has them."
+  []
+  (let [shape (create-test-shape :path {:content [{:command :move-to :params {:x 10 :y 20}}
+                                                  {:command :line-to :params {:x 50 :y 30}}
+                                                  {:command :line-to :params {:x 20 :y 45}}
+                                                  {:command :close-path :params {}}]})]
+    (-> (gsh/apply-transform shape (gmt/scale-matrix (gpt/point -1 1) (gsh/shape->center shape)))
+        (path/update-geometry))))
+
+(defn- check-transform-matrices
+  "Checks that `gsh/apply-transform-matrices` gives `shape` the
+  transform `gsh/apply-transform` gives it for `mtx`, and keeps the rest
+  of it."
+  [shape mtx]
+  (let [result   (gsh/apply-transform-matrices shape mtx)
+        expected (gsh/apply-transform shape mtx)]
+    (t/is (= (:transform expected) (:transform result)))
+    (t/is (= (:transform-inverse expected) (:transform-inverse result)))
+    (t/is (= (dissoc shape :transform :transform-inverse)
+             (dissoc result :transform :transform-inverse)))))
+
+(t/deftest transform-matrices-of-a-turn-are-those-of-apply-transform
+  (let [shape (turned-rect)]
+    (check-transform-matrices shape (gmt/rotate-matrix 120 (gsh/shape->center shape)))))
+
+(t/deftest transform-matrices-of-a-turn-come-from-the-points-of-the-shape
+  ;; The transform of the flipped path flips, its points do not: page
+  ;; space derives the new transform from the points alone
+  (let [shape  (flipped-path)
+        mtx    (gmt/rotate-matrix 30 (gsh/shape->center shape))
+        result (gsh/apply-transform-matrices shape mtx)]
+    (t/is (true? (:flip-x shape)))
+    (t/is (gmt/close? (gmt/matrix -1 0 0 1 0 0) (:transform shape)))
+    (t/is (gmt/close? (gmt/rotate-matrix 30) (:transform result)) (pr-str (:transform result)))
+    (check-transform-matrices shape mtx)))
+
+(t/deftest transform-matrices-of-a-move-keep-the-shape
+  (let [shape (flipped-path)]
+    (t/is (identical? shape (gsh/apply-transform-matrices shape (gmt/translate-matrix (gpt/point 5 -3)))))
+    (t/is (identical? shape (gsh/apply-transform-matrices shape nil)))))
+
+(t/deftest transform-matrices-of-a-squash-flat-keep-the-transform
+  ;; The points of a flat shape give no transform, so the shape keeps
+  ;; the one it had
+  (let [shape (turned-rect)
+        mtx   (gmt/scale-matrix (gpt/point 1 0) (gsh/shape->center shape))]
+    (t/is (= (:transform shape) (:transform (gsh/apply-transform-matrices shape mtx))))
+    (check-transform-matrices shape mtx)))
+
 (t/deftest squashed-shape-far-from-origin-keeps-a-valid-transform
   ;; Regression for https://github.com/penpot/penpot/issues/13324.
   ;; Squashing a path almost flat far from the origin lost precision in

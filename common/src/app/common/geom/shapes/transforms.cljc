@@ -312,6 +312,29 @@
       (not= (neg? dot-x) (neg? dot-y))
       (update :rotation -))))
 
+(defn- adjust-shape-labels
+  "`shape` with the labels (`:rotation`, `:flip-x` and `:flip-y`) a
+  transform that takes its points to `points` gives it."
+  [shape points]
+  (let [shape (adjust-shape-flips shape points)]
+    (assoc shape :rotation (mod (+ (d/nilv (:rotation shape) 0)
+                                   (d/nilv (dm/get-in shape [:modifiers :rotation]) 0))
+                                360))))
+
+(defn- derive-transform
+  "The `:transform` and `:transform-inverse` of `shape` once its points
+  are `points`, of centre `center` and box `selrect`: derived from the
+  points, or the pair it has when they give no valid matrix."
+  [shape points center selrect]
+  ;; Keep the previous pair when the new one is not a valid matrix:
+  ;; a shape squashed almost flat far from the origin has an inverse
+  ;; whose values overflow the range the backend accepts.
+  (let [transform (calculate-transform points center selrect)
+        inverse   (when (some? transform) (gmt/inverse transform))]
+    (if (and (gmt/valid-matrix? transform) (gmt/valid-matrix? inverse))
+      [transform inverse]
+      [(:transform shape (gmt/matrix)) (:transform-inverse shape (gmt/matrix))])))
+
 (defn- apply-transform-move
   "Given a new set of points transformed, set up the rectangle so it keeps
   its properties. We adjust de x,y,width,height and create a custom transform"
@@ -342,25 +365,15 @@
   (let [points    (-> (dm/get-prop shape :points)
                       (gco/transform-points transform-mtx))
 
-        shape     (adjust-shape-flips shape points)
+        shape     (adjust-shape-labels shape points)
 
         center    (gco/points->center points)
         selrect   (calculate-selrect points center)
 
-        ;; Keep the previous pair when the new one is not a valid matrix:
-        ;; a shape squashed almost flat far from the origin has an inverse
-        ;; whose values overflow the range the backend accepts.
         [transform inverse]
-        (let [transform (calculate-transform points center selrect)
-              inverse (when (some? transform) (gmt/inverse transform))]
-          (if (and (gmt/valid-matrix? transform) (gmt/valid-matrix? inverse))
-            [transform inverse]
-            [(:transform shape (gmt/matrix)) (:transform-inverse shape (gmt/matrix))]))
+        (derive-transform shape points center selrect)
 
         type     (dm/get-prop shape :type)
-        rotation (mod (+ (d/nilv (:rotation shape) 0)
-                         (d/nilv (dm/get-in shape [:modifiers :rotation]) 0))
-                      360)
 
         shape    (if (or (= type :path) (= type :bool))
                    (update shape :content path/transform-content transform-mtx)
@@ -373,8 +386,7 @@
         (assoc :transform transform)
         (assoc :transform-inverse inverse)
         (assoc :selrect selrect)
-        (assoc :points points)
-        (assoc :rotation rotation))))
+        (assoc :points points))))
 
 (defn apply-transform
   "Given a new set of points transformed, set up the rectangle so it keeps
@@ -389,6 +401,33 @@
 
     :else
     (apply-transform-generic shape transform-mtx)))
+
+(defn apply-transform-labels
+  "`shape` with the labels (`:rotation`, `:flip-x` and `:flip-y`)
+  `apply-transform` gives it for `transform-mtx`, and the rest of it as
+  it is: its points stay where they are. For code that needs the labels
+  alone."
+  [shape transform-mtx]
+  (if (or (nil? transform-mtx) ^boolean (gmt/move? transform-mtx))
+    shape
+    (adjust-shape-labels shape (gco/transform-points (dm/get-prop shape :points) transform-mtx))))
+
+(defn apply-transform-matrices
+  "`shape` with the `:transform` and `:transform-inverse` `apply-transform`
+  gives it for `transform-mtx`, and the rest of it as it is: its points
+  stay where they are. Unless `transform-mtx` moves it alone, they come
+  from the points the shape takes, whatever they were before. For code
+  that needs the transform alone."
+  [shape transform-mtx]
+  (if (or (nil? transform-mtx) ^boolean (gmt/move? transform-mtx))
+    shape
+    (let [points              (gco/transform-points (dm/get-prop shape :points) transform-mtx)
+          center              (gco/points->center points)
+          selrect             (calculate-selrect points center)
+          [transform inverse] (derive-transform shape points center selrect)]
+      (assoc shape
+             :transform transform
+             :transform-inverse inverse))))
 
 (defn- update-group-viewbox
   "Updates the viewbox for groups imported from SVG's"

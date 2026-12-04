@@ -77,7 +77,9 @@
 (def schema:options
   [:map {:title "FileOptions"}
    [:components-v2 {:optional true} ::sm/boolean]
-   [:base-font-size {:optional true} :string]])
+   [:base-font-size {:optional true} :string]
+   ;; Set on data held in board space; see `app.common.files.board-space`
+   [:board-space {:optional true} ::sm/boolean]])
 
 (def schema:data
   [:map {:title "FileData"}

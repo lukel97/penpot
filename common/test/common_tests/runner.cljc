@@ -21,6 +21,7 @@
    [common-tests.data-macros-test]
    [common-tests.data-test]
    [common-tests.exceptions-test]
+   [common-tests.files-board-space-test]
    [common-tests.files-builder-test]
    [common-tests.files-changes-test]
    [common-tests.files-migrations-0025-test]
@@ -45,6 +46,7 @@
    [common-tests.files.variant-test]
    [common-tests.flags-test]
    [common-tests.geom-align-test]
+   [common-tests.geom-board-space-test]
    [common-tests.geom-bounds-layout-nil-test]
    [common-tests.geom-bounds-map-test]
    [common-tests.geom-flex-layout-reflow-test]
@@ -152,6 +154,7 @@
    'common-tests.data-macros-test
    'common-tests.data-test
    'common-tests.exceptions-test
+   'common-tests.files-board-space-test
    'common-tests.files-builder-test
    #?(:cljs 'common-tests.fonts-test)
    #?(:cljs 'common-tests.render-wasm.modifiers-test)
@@ -179,6 +182,7 @@
    'common-tests.flags-test
    'common-tests.geom-align-test
    'common-tests.geom-bounds-layout-nil-test
+   'common-tests.geom-board-space-test
    'common-tests.geom-bounds-map-test
    'common-tests.geom-flex-layout-test
    'common-tests.geom-flex-layout-reflow-test
