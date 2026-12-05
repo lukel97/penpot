@@ -756,6 +756,169 @@ mod tests {
             .extrect(&fresh.shapes, 1.0)
     }
 
+    /// `nested_state` in board space, with the outer board clipping its
+    /// contents.
+    fn clipping_board_state() -> (State, [Uuid; 4]) {
+        let (mut state, ids) = nested_state();
+        state.shapes.get_mut(&ids[0]).expect("board").clip_content = true;
+        state.set_board_space(true);
+        (state, ids)
+    }
+
+    #[test]
+    fn a_move_of_a_clipping_board_moves_its_contents_through_its_space() {
+        let (mut state, [board, rect, nested, inner]) = clipping_board_state();
+        let translate = skia::Matrix::translate((5.0, 7.0));
+        state
+            .shapes
+            .set_modifiers(HashMap::from([(board, translate)]));
+
+        for id in [rect, nested, inner] {
+            assert_eq!(state.shapes.get_modifier(&id), None);
+        }
+        assert!(rect_close(
+            world(&state, &board),
+            Rect::from_xywh(105.0, 57.0, 200.0, 100.0)
+        ));
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(115.0, 77.0, 30.0, 40.0)
+        ));
+        assert!(rect_close(
+            world(&state, &inner),
+            Rect::from_xywh(146.0, 59.0, 3.0, 4.0)
+        ));
+
+        state.shapes.clean_all();
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(110.0, 70.0, 30.0, 40.0)
+        ));
+        assert!(rect_close(
+            world(&state, &inner),
+            Rect::from_xywh(141.0, 52.0, 3.0, 4.0)
+        ));
+    }
+
+    #[test]
+    fn a_snapped_move_of_a_clipping_board_keeps_only_the_board_modifier() {
+        let (mut state, [board, rect, nested, inner]) = clipping_board_state();
+        let translate = skia::Matrix::translate((5.0, 7.0));
+        state.shapes.set_modifiers(HashMap::from_iter(
+            [board, rect, nested, inner].map(|id| (id, translate)),
+        ));
+
+        assert_eq!(state.shapes.modifier_ids(), &[board]);
+        for id in [rect, nested, inner] {
+            assert_eq!(state.shapes.get_modifier(&id), None);
+        }
+        assert!(rect_close(
+            world(&state, &inner),
+            Rect::from_xywh(146.0, 59.0, 3.0, 4.0)
+        ));
+    }
+
+    #[test]
+    fn a_move_of_a_board_that_shows_its_contents_gives_them_modifiers() {
+        let (mut state, [board, rect, _, inner]) = nested_state();
+        state.shapes.get_mut(&board).expect("board").clip_content = false;
+        state.set_board_space(true);
+        let translate = skia::Matrix::translate((5.0, 7.0));
+        state
+            .shapes
+            .set_modifiers(HashMap::from([(board, translate)]));
+
+        assert_eq!(state.shapes.get_modifier(&rect), Some(&translate));
+        assert!(rect_close(
+            world(&state, &inner),
+            Rect::from_xywh(146.0, 59.0, 3.0, 4.0)
+        ));
+    }
+
+    #[test]
+    fn clearing_a_board_move_takes_it_back_until_the_next_move() {
+        let (mut state, [board, rect, _, _]) = clipping_board_state();
+        state.shapes.set_modifiers(HashMap::from([(
+            board,
+            skia::Matrix::translate((5.0, 7.0)),
+        )]));
+
+        // A snapped drag propagates each move from the shapes as stored
+        state.shapes.clear_transform_modifiers();
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(110.0, 70.0, 30.0, 40.0)
+        ));
+
+        state.shapes.set_modifiers(HashMap::from([(
+            board,
+            skia::Matrix::translate((-10.0, 2.0)),
+        )]));
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(100.0, 72.0, 30.0, 40.0)
+        ));
+    }
+
+    #[test]
+    fn a_root_inside_a_moved_board_leaves_the_move_to_the_modifiers() {
+        let (mut state, [board, rect, nested, inner]) = clipping_board_state();
+        let translate = skia::Matrix::translate((5.0, 7.0));
+        state
+            .shapes
+            .set_modifiers(HashMap::from([(board, translate), (inner, translate)]));
+
+        assert_eq!(state.shapes.get_modifier(&rect), Some(&translate));
+        assert_eq!(state.shapes.get_modifier(&nested), Some(&translate));
+        assert!(rect_close(
+            world(&state, &inner),
+            Rect::from_xywh(146.0, 59.0, 3.0, 4.0)
+        ));
+    }
+
+    #[test]
+    fn a_move_in_a_subtree_leaves_the_board_spaces_it_shares() {
+        let (state, [board, rect, _, _]) = clipping_board_state();
+        let mut subtree = state.shapes.subtree(&Uuid::nil());
+        let translate = skia::Matrix::translate((5.0, 7.0));
+
+        subtree.set_modifiers(HashMap::from([(board, translate)]));
+
+        let moved = subtree.get(&rect).expect("rect").bounds().to_rect();
+        assert!(rect_close(moved, Rect::from_xywh(115.0, 77.0, 30.0, 40.0)));
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(110.0, 70.0, 30.0, 40.0)
+        ));
+        drop(subtree);
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(110.0, 70.0, 30.0, 40.0)
+        ));
+    }
+
+    #[test]
+    fn a_move_of_other_shapes_takes_back_the_board_move() {
+        let (mut state, [board, rect, _, inner]) = clipping_board_state();
+        state.shapes.set_modifiers(HashMap::from([(
+            board,
+            skia::Matrix::translate((5.0, 7.0)),
+        )]));
+
+        state.shapes.set_modifiers(HashMap::from([(
+            inner,
+            skia::Matrix::translate((1.0, 1.0)),
+        )]));
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(110.0, 70.0, 30.0, 40.0)
+        ));
+        assert!(rect_close(
+            world(&state, &inner),
+            Rect::from_xywh(142.0, 53.0, 3.0, 4.0)
+        ));
+    }
+
     fn move_board(state: &mut State, board: Uuid, next: Rect) {
         state.use_shape(board);
         state.touch_board_contents(|shape| Shape::space_matrix_for(&next, &shape.transform));

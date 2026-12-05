@@ -1419,6 +1419,12 @@ impl Shape {
         self.board = link;
     }
 
+    /// The space a board opens for its contents, once linked: the shapes
+    /// inside it read their world matrix through it.
+    pub fn contents_space(&self) -> Option<&Rc<BoardSpace>> {
+        self.space.as_ref()
+    }
+
     /// The link for the children of the shape: the space a board opens,
     /// made on first use, or the shape's own space for other shapes.
     pub fn children_link(&mut self) -> BoardLink {

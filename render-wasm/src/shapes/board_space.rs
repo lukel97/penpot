@@ -43,6 +43,10 @@ pub struct BoardSpace {
     parent: RefCell<Option<Rc<BoardSpace>>>,
     /// The board's space matrix, in the space of its parent.
     local: Cell<Matrix>,
+    /// A page-space move a gesture previews on the board, applied after
+    /// `local` and the parent's world matrix: the shapes inside follow it
+    /// without a modifier each.
+    moved: Cell<Option<Matrix>>,
     /// `local` then the parent's world matrix; `None` for the identity.
     world: Cell<Option<Matrix>>,
     /// Stamp of `world`; zero until it is computed for the current
@@ -59,6 +63,7 @@ impl BoardSpace {
         Rc::new(Self {
             parent: RefCell::new(parent),
             local: Cell::new(local),
+            moved: Cell::new(None),
             world: Cell::new(None),
             stamp: Cell::new(0),
             parent_stamp: Cell::new(0),
@@ -81,6 +86,10 @@ impl BoardSpace {
                     Some(parent_world) => Matrix::concat(&parent_world, &local),
                     None => local,
                 };
+                let world = match self.moved.get() {
+                    Some(moved) => Matrix::concat(&moved, &world),
+                    None => world,
+                };
                 self.world.set(Some(world).filter(|m| !m.is_identity()));
                 self.parent_stamp.set(parent_stamp);
                 self.stamp.set(next_stamp());
@@ -93,6 +102,17 @@ impl BoardSpace {
     pub fn set_local(&self, local: Matrix) {
         if self.local.get() != local {
             self.local.set(local);
+            self.stamp.set(0);
+            next_epoch();
+        }
+    }
+
+    /// Moves the space, and the spaces inside it, by the page-space
+    /// `moved` on top of where the board stores it; `None` takes the move
+    /// back.
+    pub fn set_moved(&self, moved: Option<Matrix>) {
+        if self.moved.get() != moved {
+            self.moved.set(moved);
             self.stamp.set(0);
             next_epoch();
         }
@@ -205,6 +225,34 @@ mod tests {
         let (_, before) = inner.resolve();
         other.set_local(Matrix::translate((2.0, 2.0)));
         assert_eq!(inner.resolve().1, before);
+    }
+
+    #[test]
+    fn a_moved_space_moves_the_spaces_inside_it_until_the_move_is_taken_back() {
+        let outer = BoardSpace::new(Matrix::translate((100.0, 50.0)), None);
+        let inner = BoardSpace::new(Matrix::translate((10.0, 5.0)), Some(Rc::clone(&outer)));
+        let (_, before) = inner.resolve();
+        outer.set_moved(Some(Matrix::translate((7.0, -3.0))));
+        let (world, moved) = inner.resolve();
+        assert_ne!(before, moved);
+        assert!(close(world, Matrix::translate((117.0, 52.0))));
+        assert!(close(outer.resolve().0, Matrix::translate((107.0, 47.0))));
+        outer.set_moved(None);
+        let (world, after) = inner.resolve();
+        assert_ne!(moved, after);
+        assert!(close(world, Matrix::translate((110.0, 55.0))));
+    }
+
+    #[test]
+    fn a_move_applies_in_page_space_after_a_rotated_space() {
+        let mut rotate = Matrix::rotate_deg(90.0);
+        rotate.post_translate((100.0, 50.0));
+        let outer = BoardSpace::new(rotate, None);
+        let inner = BoardSpace::new(Matrix::translate((10.0, 0.0)), Some(Rc::clone(&outer)));
+        outer.set_moved(Some(Matrix::translate((5.0, 0.0))));
+        // (10, 0) turns to (0, 10), lands on (100, 60) and moves to (105, 60)
+        let point = inner.resolve().0.expect("world").map_point((0.0, 0.0));
+        assert!((point.x - 105.0).abs() < 1e-4 && (point.y - 60.0).abs() < 1e-4);
     }
 
     #[test]
