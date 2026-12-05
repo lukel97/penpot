@@ -8,6 +8,7 @@
   "The main entry point for UI part needed by the exporter."
   (:require
    [app.common.data :as d]
+   [app.common.files.board-space :as cfbs]
    [app.common.geom.shapes.bounds :as gsb]
    [app.common.logging :as log]
    [app.common.math :as mth]
@@ -277,7 +278,8 @@
   (ptk/reify ::fetch-components-bundle
     ptk/WatchEvent
     (watch [_ state _]
-      (let [features (get state :features)]
+      (let [;; The SVG renderer reads page geometry
+            features (disj (get state :features) cfbs/feature)]
         (->> (repo/cmd! :get-file {:id file-id :features features})
              (rx/map (fn [file] #(assoc % :file file))))))))
 

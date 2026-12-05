@@ -212,7 +212,7 @@
     {:as props
      :keys [reg-objects? save-undo? stack-undo? attrs ignore-tree page-id
             ignore-touched undo-group with-objects? changed-sub-attr changed-item-index translation?
-            skip-grid-reassignment? skip-component-sync? resize-ids]
+            skip-grid-reassignment? skip-component-sync? resize-ids stored-geometry]
      :or {reg-objects? false
           save-undo? true
           stack-undo? false
@@ -226,11 +226,16 @@
      ptk/WatchEvent
      (watch [it state _]
 
-       (if (::update-shapes-buffer state)
+       ;; The buffer works in page space
+       (if (and (::update-shapes-buffer state) (not stored-geometry))
          (rx/of (update-shapes-buffer ids update-fn props))
 
          (let [page-id   (or page-id (get state :current-page-id))
-               objects   (dsh/lookup-page-objects state page-id)
+               ;; With `stored-geometry`, `update-fn` works on the shapes
+               ;; as stored, in the space of their boards
+               objects   (if stored-geometry
+                           (dsh/lookup-stored-page-objects state (:current-file-id state) page-id)
+                           (dsh/lookup-page-objects state page-id))
                ids       (into [] (filter some?) ids)
 
                ;; Parent resizing only reads the builder objects for groups

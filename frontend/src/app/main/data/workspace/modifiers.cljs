@@ -365,7 +365,7 @@
         (ensure-interactive-transform-end!)
         (wasm.api/clean-modifiers)
         (vreset! wasm-structure-modifiers-active? false)
-        (set-wasm-props! (dsh/lookup-page-objects state) (:wasm-props state) [])))
+        (set-wasm-props! (dsh/lookup-stored-page-objects state) (:wasm-props state) [])))
 
     ptk/UpdateEvent
     (update [_ state]
@@ -779,7 +779,7 @@
             (when @wasm-structure-modifiers-active?
               (wasm.api/clean-modifiers)
               (vreset! wasm-structure-modifiers-active? false))
-            (let [objects (dsh/lookup-page-objects state)]
+            (let [objects (dsh/lookup-stored-page-objects state)]
               (set-wasm-props! objects (:prev-wasm-props state) (:wasm-props state))
               (wasm.api/clean-modifiers)
               (wasm.api/set-structure-modifiers (parse-structure-modifiers modif-tree))
@@ -868,12 +868,16 @@
               (wselect/use-shape id)
               (wasm.api/set-shape-grow-type value)))
 
-          (let [objects (dsh/lookup-page-objects state)
-
-                ;; Board-space shapes follow their board: a move writes the
-                ;; shapes that share the moved shape's space only.
+          (let [;; Board-space shapes follow their board: a move writes the
+                ;; shapes that share the moved shape's space only. The
+                ;; commit works on the stored values.
                 board-space?
                 (cfbs/board-space-data? (dsh/lookup-file-data state))
+
+                objects
+                (if board-space?
+                  (dsh/lookup-stored-page-objects state)
+                  (dsh/lookup-page-objects state))
 
                 subtree-ids
                 (fn [id]
@@ -958,6 +962,7 @@
                     (assoc :reg-objects? true)
                     (assoc :ignore-tree ignore-tree)
                     (assoc :translation? translation?)
+                    (assoc :stored-geometry board-space?)
                     ;; Attributes that can change in the transform. This
                     ;; way we don't have to check all the attributes
                     (assoc :attrs transform-attrs))

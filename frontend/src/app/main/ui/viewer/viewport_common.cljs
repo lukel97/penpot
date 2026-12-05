@@ -9,6 +9,7 @@
   (:require
    [app.common.data :as d]
    [app.common.files.helpers :as cfh]
+   [app.common.files.page-view :as cfpv]
    [app.common.geom.point :as gpt]
    [app.common.geom.shapes :as gsh]
    [app.common.types.modifiers :as ctm]
@@ -16,14 +17,10 @@
 
 (defn prepare-objects
   [frame size delta objects]
-  (let [frame-id  (:id frame)
-        vector  (-> (gpt/point (:x size) (:y size))
-                    (gpt/add delta)
-                    (gpt/negate))
-        update-fn #(d/update-when %1 %2 gsh/transform-shape (ctm/move-modifiers vector))]
-    (->> (cfh/get-children-ids objects frame-id)
-         (into [frame-id])
-         (reduce update-fn objects))))
+  (let [vector (-> (gpt/point (:x size) (:y size))
+                   (gpt/add delta)
+                   (gpt/negate))]
+    (cfpv/move-subtree objects (:id frame) vector)))
 
 (defn get-fixed-ids
   [objects]

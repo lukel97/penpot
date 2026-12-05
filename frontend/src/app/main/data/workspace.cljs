@@ -242,7 +242,8 @@
                            :ignore-geometry true}]})
                   result))
               []
-              (dsh/lookup-page-objects state file-id page-id))]
+              ;; render-wasm computes the runs as stored
+              (dsh/lookup-stored-page-objects state file-id page-id))]
          (if (d/not-empty? changes)
            (rx/of (dch/commit-changes
                    {:redo-changes changes :undo-changes []
@@ -302,7 +303,7 @@
   [state file-id]
   (let [file         (dsh/lookup-file state file-id)
         file-data    (:data file)
-        libraries    (refs/select-libraries (:files state) file-id)
+        libraries    (refs/select-libraries (dsh/lookup-libraries state) file-id)
         pages-index  (:pages-index file-data)
         {:keys [num-shapes max-shapes-per-page]} (compute-shape-stats pages-index)
         n-pages      (count (:pages file-data))

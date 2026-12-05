@@ -86,7 +86,9 @@
 
     ptk/WatchEvent
     (watch [_ state _]
-      (let [page (dsh/lookup-page state file-id page-id)
+      (let [;; As stored: the worker replays changes on it, and media
+            ;; collection reads no geometry
+            page (dm/get-in state [:files file-id :data :pages-index page-id])
             uris (into #{} xf:collect-file-media (:objects page))]
         (rx/merge
          (rx/of (ptk/data-event ::initialized page-id))
