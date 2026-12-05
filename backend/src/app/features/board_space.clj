@@ -5,16 +5,24 @@
 ;; Copyright (c) KALEIDOS SUBSIDIARY SL
 
 (ns app.features.board-space
-  "Backend boundary for clients that work with board-space geometry.
+  "Backend boundary for board-space geometry.
 
-  Storage stays in page space. A client that declares the
-  `fdata/board-space` feature gets its file converted to board space
-  where it is served, and its changes are applied to a board-space copy
-  of the pages and components they touch, then written back as page
-  space."
+  `fdata/board-space` names both a way to store a file and a way for a
+  client to work. A file with the feature stores its geometry in board
+  space, and its data carries `[:options :board-space]`; a client that
+  declares the feature works in board space. When the two differ, the
+  backend converts: it serves the file in the client's space, and
+  applies the client's changes to a copy of the pages and components
+  they touch in the client's space, written back in the file's.
+
+  The data of a file follows its features when it is stored
+  (`sync-storage`): a file that gains the feature, such as a new file of
+  a team that has it or a file being migrated, is converted to board
+  space once."
   (:require
    [app.common.files.board-space :as cfbs]
-   [app.common.files.changes :as cpc]))
+   [app.common.files.changes :as cpc]
+   [app.features.fdata :as fdata]))
 
 (set! *warn-on-reflection* true)
 
@@ -23,12 +31,34 @@
   [params]
   (contains? (:features params) cfbs/feature))
 
-(defn file->board-space
-  "Converts the inline pages and components of `file` to board space.
-  Pages that are still pointers are left as they are: the caller
-  realizes them first."
+(defn stored?
+  "True when the data of `file` is stored in board space."
   [file]
-  (update file :data cfbs/data->board-space))
+  (cfbs/board-space-data? (:data file)))
+
+(defn for-client
+  "`file` as the client of `params` reads it: in board space when the
+  client works in board space, in page space otherwise. A file already
+  stored in that space is served as it is; otherwise its pointers are
+  realized and every page and component is converted."
+  [cfg file params]
+  (let [client? (requested? params)]
+    (if (= client? (stored? file))
+      file
+      (-> (fdata/realize-pointers cfg file)
+          (update :data (if client? cfbs/data->board-space cfbs/data->page-space))))))
+
+(defn sync-storage
+  "Keeps the data of `file` in the space its features name: converted to
+  board space when the file has `fdata/board-space`, to page space when
+  it has not. A no-op unless the feature was just added or removed."
+  [cfg {:keys [features data] :as file}]
+  (if (or (nil? data) (= (contains? features cfbs/feature) (stored? file)))
+    file
+    (-> (fdata/realize-pointers cfg file)
+        (update :data (if (contains? features cfbs/feature)
+                        cfbs/data->board-space
+                        cfbs/data->page-space)))))
 
 (defn- touched-containers
   "Paths of the containers `changes` touch: pages by `:page-id` or by the
@@ -66,7 +96,7 @@
     (when (contains? container :objects)
       (:objects container))))
 
-(defn process-changes
+(defn- apply-board-changes
   "Applies board-space `changes` to page-space file `data`. The touched
   containers are converted to board space, the changes are applied
   there and the result is written back as page space: shapes the
@@ -101,3 +131,50 @@
                 data
                 paths)
         (update :options dissoc :board-space))))
+
+(defn- apply-page-changes
+  "Applies page-space `changes` to board-space file `data`, the other way
+  round from `apply-board-changes`: shapes the changes did not touch,
+  and that no changed board leaves in place on the page, keep their
+  stored values."
+  [data changes]
+  (let [paths   (touched-containers changes)
+        stored  (reduce (fn [result path]
+                          (if-let [objects (container-objects data path)]
+                            (assoc result path (decode-objects objects))
+                            result))
+                        {}
+                        paths)
+        local   (update-vals stored cfbs/objects->page-space)
+
+        data    (-> (reduce-kv (fn [data path objects]
+                                 (assoc-in data (conj path :objects) objects))
+                               data
+                               local)
+                    (update :options dissoc :board-space)
+                    (cpc/process-changes changes))]
+
+    (-> (reduce (fn [data path]
+                  (if-let [objects (container-objects data path)]
+                    (assoc-in data (conj path :objects)
+                              (if (contains? stored path)
+                                (cfbs/write-back-board (get stored path)
+                                                       (get local path)
+                                                       objects)
+                                (cfbs/objects->board-space objects)))
+                    data))
+                data
+                paths)
+        (assoc-in [:options :board-space] true))))
+
+(defn process-changes
+  "Applies the `changes` of a client to file `data`. With `client?` the
+  client works in board space. Changes in the space the data is stored
+  in apply as they are; otherwise the touched containers are converted
+  for them."
+  [data changes client?]
+  (let [stored? (cfbs/board-space-data? data)]
+    (cond
+      (= client? stored?) (cpc/process-changes data changes)
+      client?             (apply-board-changes data changes)
+      :else               (apply-page-changes data changes))))

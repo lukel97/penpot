@@ -76,9 +76,6 @@
 ;; team feature field
 (def frontend-only-features
   #{"styles/v2"
-    ;; The client works with board-space geometry. Storage stays in
-    ;; page space: the backend converts where it serves and saves.
-    "fdata/board-space"
     "plugins/runtime"
     "text-editor/v2-html-paste"
     "text-editor/v2"
@@ -91,7 +88,11 @@
 ;; fallback when frontend reports no support for it
 (def backend-only-features
   #{"fdata/pointer-map"
-    "fdata/objects-map"})
+    "fdata/objects-map"
+    ;; On a file, the data is stored in board space; on a client, the
+    ;; client works in board space. The backend converts when they
+    ;; differ (see `app.features.board-space`).
+    "fdata/board-space"})
 
 ;; A set of features that should not be propagated to team on creating
 ;; or modifying a file or creating or modifying a team

@@ -122,8 +122,9 @@
                    app.loggers.audit/submit (constantly nil)
                    app.auth/derive-password identity
                    app.auth/verify-password (fn [a b] {:valid (= a b)})
-                   ;; Board space is a client opt-in: tests that need it
-                   ;; send the feature themselves
+                   ;; Files are stored in page space: tests that need
+                   ;; board space give the feature to the file or the
+                   ;; client
                    app.common.features/get-enabled-features
                    (fn [& _] (disj app.common.features/supported-features
                                    "fdata/board-space"))]

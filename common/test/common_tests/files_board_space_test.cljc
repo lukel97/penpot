@@ -270,3 +270,45 @@
              (set (cfbs/frame-member-ids objects (:board ids)))))
     (t/is (= [(:in-nested ids)] (cfbs/frame-member-ids objects (:nested ids))))
     (t/is (= [] (cfbs/frame-member-ids objects (:other ids))))))
+
+(t/deftest write-back-board-keeps-untouched-geometry
+  (let [before (page-space-objects)
+        stored (cfbs/objects->board-space before)
+        after  (assoc-in before [(:board ids) :name] "Renamed")
+        result (cfbs/write-back-board stored before after)]
+    (t/is (= "Renamed" (get-in result [(:board ids) :name])))
+    (t/is (identical? (get stored (:in-board ids)) (get result (:in-board ids))))
+    (t/is (identical? (get-in stored [(:board ids) :selrect])
+                      (get-in result [(:board ids) :selrect])))))
+
+(t/deftest write-back-board-stores-changes-in-board-space
+  (let [before (page-space-objects)
+        stored (cfbs/objects->board-space before)
+        shift  (gmt/translate-matrix 0 25)
+        moved  (into [(:board ids)] [(:in-board ids) (:nested ids) (:in-nested ids)])
+        after  (reduce (fn [objects id] (update objects id gbs/transform-geometry shift))
+                       before
+                       moved)
+        result (cfbs/write-back-board stored before after)
+        back   (cfbs/objects->page-space result)]
+    (t/testing "the page view of the result is the new page-space data"
+      (doseq [id moved]
+        (t/is (shape-close? (get after id) (get back id)))))
+    (t/testing "contents that follow their board keep their stored values"
+      (t/is (shape-close? (get stored (:in-nested ids)) (get result (:in-nested ids)))))))
+
+(t/deftest write-back-board-keeps-contents-of-a-board-moved-alone
+  (let [before (page-space-objects)
+        stored (cfbs/objects->board-space before)
+        after  (update before (:board ids) gbs/transform-geometry (gmt/translate-matrix 0 25))
+        result (cfbs/write-back-board stored before after)
+        back   (cfbs/objects->page-space result)]
+    (doseq [id [(:in-board ids) (:nested ids) (:in-nested ids)]]
+      (t/is (shape-close? (get before id) (get back id))))))
+
+(t/deftest write-back-board-removes-deleted-shapes
+  (let [before (page-space-objects)
+        stored (cfbs/objects->board-space before)
+        after  (dissoc before (:top ids))
+        result (cfbs/write-back-board stored before after)]
+    (t/is (not (contains? result (:top ids))))))

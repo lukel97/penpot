@@ -37,6 +37,7 @@
    [app.config :as cf]
    [app.db :as db]
    [app.db.sql :as-alias sql]
+   [app.features.board-space :as board-space]
    [app.storage :as sto]
    [app.storage.impl :as sto.impl]
    [app.util.events :as events]
@@ -280,6 +281,11 @@
                                             {:realize? true
                                              :include-deleted? true
                                              :lock-for-update? true})
+                        ;; Exports stay in page space, so older instances
+                        ;; and other tools read them
+                        :always
+                        (as-> $ (board-space/for-client cfg $ {}))
+
                         detach?
                         (-> (ctf/detach-external-references file-id)
                             (dissoc :libraries))

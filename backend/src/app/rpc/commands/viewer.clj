@@ -15,6 +15,7 @@
    [app.common.types.file :as ctf]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.board-space :as feat.board-space]
    [app.features.fdata :as fdata]
    [app.rpc :as-alias rpc]
    [app.rpc.commands.teams :as teams]
@@ -220,6 +221,12 @@
         (when (= :share-link (:type perms))
           (fdata/realize-pointers cfg file))
 
+        ;; The viewer gets the file in the space it works in
+        file    (feat.board-space/for-client cfg file params)
+
+        realized-data
+        (some-> realized-data (as-> $ (feat.board-space/for-client cfg $ params)))
+
         file    (cond-> file
                   (= :share-link (:type perms))
                   (-> (update :data remove-not-allowed-pages (:pages perms))
@@ -233,6 +240,7 @@
         libs    (->> (bfc/get-file-libraries conn file-id)
                      (mapv (fn [{:keys [id] :as lib}]
                              (-> (merge lib (bfc/get-file cfg id))
+                                 (as-> $ (feat.board-space/for-client cfg $ params))
                                  (bfc/file->response)))))
 
         ;; A share link never grants pages of a linked library, so trim

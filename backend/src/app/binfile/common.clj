@@ -24,6 +24,7 @@
    [app.common.weak :as weak]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.board-space :as board-space]
    [app.features.fdata :as fdata]
    [app.features.file-migrations :as fmigr]
    [app.loggers.audit :as-alias audit]
@@ -857,7 +858,11 @@
   ;; same pass that wraps the pages, not rely on `enable-pointer-map`
   ;; tracking it afterwards.
   (binding [pmap/*tracked* (pmap/create-tracked :inherit true)]
-    (let [file (if (and (contains? features "fdata/objects-map")
+    (let [;; The data follows the file features: a file that just gained
+          ;; or lost `fdata/board-space` is converted here, once
+          file (board-space/sync-storage cfg file)
+
+          file (if (and (contains? features "fdata/objects-map")
                         (:data file))
                  (fdata/enable-objects-map file)
                  file)

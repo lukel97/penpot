@@ -6,6 +6,8 @@
 
 (ns backend-tests.rpc-file-board-space-test
   (:require
+   [app.binfile.common :as bfc]
+   [app.binfile.v3 :as v3]
    [app.common.features :as cfeat]
    [app.common.files.board-space :as cfbs]
    [app.common.geom.board-space :as gbs]
@@ -17,8 +19,10 @@
    [app.config :as cf]
    [app.rpc :as-alias rpc]
    [app.rpc.commands.files :as files]
+   [app.storage.tmp :as tmp]
    [backend-tests.helpers :as th]
-   [clojure.test :as t]))
+   [clojure.test :as t]
+   [datoteka.io :as io]))
 
 (t/use-fixtures :once th/state-init)
 (t/use-fixtures :each th/database-reset)
@@ -47,13 +51,16 @@
    :obj shape})
 
 (defn- create-file
-  "A file with a rotated board holding a rect, and a second board, all
-  stored in page space."
-  []
+  "A file with a rotated board holding a rect, and a second board, added
+  by a page-space client. The file is stored in page space unless its
+  `features` say otherwise."
+  [& {:keys [features]}]
   (let [profile  (th/create-profile* 1)
-        file     (th/create-file* 1 {:profile-id (:id profile)
-                                     :project-id (:default-project-id profile)
-                                     :is-shared false})
+        file     (th/create-file* 1 (cond-> {:profile-id (:id profile)
+                                             :project-id (:default-project-id profile)
+                                             :is-shared false}
+                                      (some? features)
+                                      (assoc :features features)))
         page-id  (-> file :data :pages first)
         board-id (uuid/next)
         other-id (uuid/next)
@@ -69,7 +76,8 @@
                      :changes [(add-change page-id board)
                                (add-change page-id other)
                                (add-change page-id rect)])
-    {:profile-id (:id profile)
+    {:profile    profile
+     :profile-id (:id profile)
      :file-id    (:id file)
      :page-id    page-id
      :board-id   board-id
@@ -90,17 +98,40 @@
   (get-in (get-data ctx features) [:pages-index page-id :objects]))
 
 (defn- update-file
-  [{:keys [profile-id file-id]} revn changes]
-  (let [out (th/command! {::th/type :update-file
-                          ::rpc/profile-id profile-id
-                          :id file-id
-                          :session-id (uuid/next)
-                          :revn revn
-                          :vern 0
-                          :features board-features
-                          :changes changes})]
-    (t/is (nil? (:error out)))
-    (:result out)))
+  ([ctx revn changes]
+   (update-file ctx revn changes board-features))
+  ([{:keys [profile-id file-id]} revn changes features]
+   (let [out (th/command! {::th/type :update-file
+                           ::rpc/profile-id profile-id
+                           :id file-id
+                           :session-id (uuid/next)
+                           :revn revn
+                           :vern 0
+                           :features features
+                           :changes changes})]
+     (t/is (nil? (:error out)))
+     (:result out))))
+
+(defn- stored-data
+  "The data of the file as it is stored."
+  [{:keys [file-id]}]
+  (:data (bfc/get-file th/*system* file-id :realize? true)))
+
+(defn- stored-objects
+  [{:keys [page-id] :as ctx}]
+  (get-in (stored-data ctx) [:pages-index page-id :objects]))
+
+(defn- move-board-ops
+  [board dx dy]
+  (let [moved (gbs/transform-geometry board (gmt/translate-matrix dx dy))]
+    (for [attr [:x :y :selrect :points]]
+      {:type :set :attr attr :val (get moved attr)})))
+
+(defn- identical-geometry?
+  [a b]
+  (and (= (:selrect a) (:selrect b))
+       (= (:points a) (:points b))
+       (= (:transform a) (:transform b))))
 
 (defn- points-close?
   [a b]
@@ -169,3 +200,112 @@
     (update-file ctx 1 [{:type :mod-obj :page-id page-id :id rect-id
                          :operations [{:type :set :attr :name :val "Renamed"}]}])
     (t/is (not (cfbs/board-space-data? (get-data ctx page-features))))))
+
+(t/deftest files-with-the-feature-are-stored-in-board-space
+  (let [{:keys [page-id rect-id] :as ctx} (create-file :features board-features)
+        stored (stored-data ctx)
+        rect   (get-in stored [:pages-index page-id :objects rect-id])]
+    (t/is (cfbs/board-space-data? stored))
+    (t/is (mth/close? 10 (-> rect :selrect :x) 1e-9))
+    (t/is (mth/close? 0 (:rotation rect) 1e-9))
+    (t/testing "page-space clients read page space"
+      (let [page-rect (get (get-objects ctx page-features) rect-id)]
+        (t/is (mth/close? 30 (:rotation page-rect) 1e-9))
+        (t/is (points-close? (get (cfbs/objects->page-space (stored-objects ctx)) rect-id)
+                             page-rect))))
+    (t/testing "board-space clients read the stored data"
+      (t/is (= (:selrect rect)
+               (get-in (get-objects ctx board-features) [rect-id :selrect]))))))
+
+(t/deftest page-space-saves-keep-board-space-storage
+  (let [{:keys [page-id board-id rect-id] :as ctx} (create-file :features board-features)
+        before (get-objects ctx page-features)
+        stored (stored-objects ctx)]
+    (t/testing "attribute changes keep the stored geometry"
+      (update-file ctx 1 [{:type :mod-obj :page-id page-id :id rect-id
+                           :operations [{:type :set :attr :name :val "Renamed"}]}]
+                   page-features)
+      (let [after (stored-objects ctx)]
+        (t/is (= "Renamed" (get-in after [rect-id :name])))
+        (t/is (= (get-in stored [rect-id :selrect]) (get-in after [rect-id :selrect])))))
+    (t/testing "a board moved alone leaves its contents on the page"
+      (update-file ctx 2 [{:type :mod-obj :page-id page-id :id board-id
+                           :operations (move-board-ops (get before board-id) 50 0)}]
+                   page-features)
+      (let [after (get-objects ctx page-features)]
+        (t/is (cfbs/board-space-data? (stored-data ctx)))
+        (t/is (mth/close? (+ 50 (get-in before [board-id :selrect :x]))
+                          (get-in after [board-id :selrect :x])
+                          1e-6))
+        (t/is (points-close? (get before rect-id) (get after rect-id)))))))
+
+(t/deftest board-space-saves-to-board-space-files-apply-as-they-are
+  (let [{:keys [page-id board-id rect-id] :as ctx} (create-file :features board-features)
+        before (get-objects ctx page-features)
+        stored (stored-objects ctx)]
+    (update-file ctx 1 [{:type :mod-obj :page-id page-id :id board-id
+                         :operations (move-board-ops (get stored board-id) 50 0)}])
+    (t/is (identical-geometry? (get stored rect-id) (get (stored-objects ctx) rect-id)))
+    (t/is (points-close? (gbs/transform-geometry (get before rect-id) (gmt/translate-matrix 50 0))
+                         (get (get-objects ctx page-features) rect-id)))))
+
+(t/deftest saving-a-file-that-gained-the-feature-converts-it
+  (let [{:keys [page-id rect-id] :as ctx} (create-file)
+        before (get-objects ctx page-features)]
+    (t/is (not (cfbs/board-space-data? (stored-data ctx))))
+    ;; The backend enables the feature: the team gains it on the next
+    ;; save, and so does the file
+    (with-redefs [cfeat/get-enabled-features (constantly board-features)]
+      (update-file ctx 1 [{:type :mod-obj :page-id page-id :id rect-id
+                           :operations [{:type :set :attr :name :val "Renamed"}]}]
+                   page-features))
+    (t/is (cfbs/board-space-data? (stored-data ctx)))
+    (let [after (get-objects ctx page-features)]
+      (t/is (= "Renamed" (get-in after [rect-id :name])))
+      (doseq [id (keys before)]
+        (t/is (points-close? (get before id) (get after id)))))))
+
+(t/deftest exports-of-board-space-files-are-page-space
+  (let [{:keys [profile file-id rect-id] :as ctx} (create-file :features board-features)
+        before (get-objects ctx page-features)
+        output (tmp/tempfile :suffix ".zip")]
+    (v3/export-files!
+     (-> th/*system*
+         (assoc ::bfc/file-ids #{file-id})
+         (assoc ::bfc/export-type :detach-libraries)
+         (assoc ::bfc/output (io/output-stream output))))
+    (let [result   (-> th/*system*
+                       (assoc ::bfc/project-id (:default-project-id profile))
+                       (assoc ::bfc/profile-id (:id profile))
+                       (assoc ::bfc/team-id (:default-team-id profile))
+                       (assoc ::bfc/input output)
+                       (v3/import-files!))
+          imported (bfc/get-file th/*system* (first (:file-ids result)) :realize? true)
+          page-id  (-> imported :data :pages first)
+          rect     (get-in imported [:data :pages-index page-id :objects rect-id])]
+      (t/is (not (contains? (:features imported) cfbs/feature)))
+      (t/is (not (cfbs/board-space-data? (:data imported))))
+      (t/is (points-close? (get before rect-id) rect)))))
+
+(t/deftest snapshots-are-served-in-the-client-space
+  (let [{:keys [profile-id file-id page-id rect-id] :as ctx} (create-file :features board-features)
+        before  (get-objects ctx page-features)
+        out     (th/command! {::th/type :create-file-snapshot
+                              ::rpc/profile-id profile-id
+                              :file-id file-id
+                              :label "before"})
+        snap-id (-> out :result :id)
+        preview (fn [features]
+                  (let [out (th/command! {::th/type :get-file-snapshot
+                                          ::rpc/profile-id profile-id
+                                          :file-id file-id
+                                          :id snap-id
+                                          :features features})]
+                    (t/is (nil? (:error out)))
+                    (-> out :result :data)))]
+    (t/is (nil? (:error out)))
+    (t/is (cfbs/board-space-data? (preview board-features)))
+    (let [data (preview page-features)]
+      (t/is (not (cfbs/board-space-data? data)))
+      (t/is (points-close? (get before rect-id)
+                           (get-in data [:pages-index page-id :objects rect-id]))))))

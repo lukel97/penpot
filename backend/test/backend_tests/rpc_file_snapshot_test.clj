@@ -272,11 +272,13 @@
                                       :frame-id uuid/zero
                                       :parent-id uuid/zero
                                       :type :rect})}]))
+    ;; A page-space client: the preview is compared with the stored data
     (let [preview-out (th/command! {::th/type :get-file-snapshot
                                     ::rpc/profile-id (:id profile)
                                     :file-id file-id
                                     :id snap-id
-                                    :features cfeat/supported-features})
+                                    :features (disj cfeat/supported-features
+                                                    "fdata/board-space")})
           _           (t/is (nil? (:error preview-out)))
           preview     (:result preview-out)
           restore-out (th/command! {::th/type :restore-file-snapshot
