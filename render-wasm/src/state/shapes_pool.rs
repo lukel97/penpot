@@ -57,10 +57,31 @@ pub struct ShapesPoolImpl {
     /// (K = number of modified shapes) instead of O(N_shapes) — avoids
     /// building a full reverse-index HashMap on every call.
     modifier_uuids: Vec<Uuid>,
+    /// The last `set_modifiers` call when its roots all moved by one
+    /// translation, so every entry in `modifiers` holds it. While the tree
+    /// stays as it is, the next move of the same roots only replaces that
+    /// matrix.
+    uniform_move: Option<UniformMove>,
     /// Structure entries, keyed by index
     structure: IdMap<usize, Vec<StructureEntry>>,
     /// Scale content values, keyed by index
     scale_content: IdMap<usize, f32>,
+}
+
+/// The roots of a `set_modifiers` call that moved them all by one
+/// translation.
+struct UniformMove {
+    /// The sorted indices of the roots.
+    roots: Vec<usize>,
+    /// What the move expanded to, while `clear_transform_modifiers` leaves
+    /// the pool without modifiers.
+    parked: Option<ParkedMove>,
+}
+
+struct ParkedMove {
+    modifiers: IdMap<usize, skia::Matrix>,
+    modified_shape_cache: IdMap<usize, OnceCell<Shape>>,
+    modifier_uuids: Vec<Uuid>,
 }
 
 // Type aliases - no longer need lifetimes!
@@ -78,6 +99,7 @@ impl ShapesPoolImpl {
             modified_shape_cache: IdMap::default(),
             modifiers: IdMap::default(),
             modifier_uuids: Vec::new(),
+            uniform_move: None,
             structure: IdMap::default(),
             scale_content: IdMap::default(),
         }
@@ -129,6 +151,7 @@ impl ShapesPoolImpl {
 
         // Simply store the UUID -> index mapping. No unsafe lifetime tricks needed!
         self.uuid_to_idx.insert(id, idx);
+        self.uniform_move = None;
         self.counter += 1;
 
         &mut self.shapes[idx]
@@ -164,10 +187,12 @@ impl ShapesPoolImpl {
 
     pub fn get_mut(&mut self, id: &Uuid) -> Option<&mut Shape> {
         let idx = *self.uuid_to_idx.get(id)?;
-        // The caller may change the shape, so its modified copy goes stale.
+        // The caller may change the shape, so its modified copy goes stale,
+        // and so may the descendants a move reaches.
         if let Some(cell) = self.modified_shape_cache.get_mut(&idx) {
             *cell = OnceCell::new();
         }
+        self.uniform_move = None;
         Some(&mut self.shapes[idx])
     }
 
@@ -269,7 +294,8 @@ impl ShapesPoolImpl {
     }
 
     fn clean_shape_cache(&mut self) {
-        self.modified_shape_cache.clear()
+        self.modified_shape_cache.clear();
+        self.uniform_move = None;
     }
 
     pub fn dependent_ancestor_ids<'a>(&'a self, id: &Uuid) -> impl Iterator<Item = Uuid> + 'a {
@@ -318,6 +344,17 @@ impl ShapesPoolImpl {
     }
 
     pub fn set_modifiers(&mut self, modifiers: HashMap<Uuid, skia::Matrix>) {
+        let uniform_move = self.uniform_move_of(&modifiers);
+        if let Some((matrix, roots)) = &uniform_move {
+            if self.move_same_roots(roots, matrix) {
+                return;
+            }
+        }
+        self.uniform_move = uniform_move.map(|(_, roots)| UniformMove {
+            roots,
+            parked: None,
+        });
+
         let mut ids = Vec::<Uuid>::new();
         let mut modifiers_with_idx =
             IdMap::with_capacity_and_hasher(modifiers.len(), Default::default());
@@ -375,6 +412,54 @@ impl ShapesPoolImpl {
         self.modifier_uuids = roots;
     }
 
+    /// Moves the roots of the last uniform move again, by `matrix`, when
+    /// `roots` are the same: every entry, expanded to their descendants,
+    /// takes the new translation.
+    fn move_same_roots(&mut self, roots: &[usize], matrix: &skia::Matrix) -> bool {
+        let Some(last) = self
+            .uniform_move
+            .as_mut()
+            .filter(|last| last.roots == roots)
+        else {
+            return false;
+        };
+        if let Some(parked) = last.parked.take() {
+            // Only `set_modifiers` writes modifiers, so the pool holds none
+            // since they were parked.
+            let added =
+                std::mem::replace(&mut self.modified_shape_cache, parked.modified_shape_cache);
+            self.modified_shape_cache.extend(added);
+            self.modifiers = parked.modifiers;
+            self.modifier_uuids = parked.modifier_uuids;
+        }
+        for value in self.modifiers.values_mut() {
+            *value = *matrix;
+        }
+        for cell in self.modified_shape_cache.values_mut() {
+            *cell = OnceCell::new();
+        }
+        true
+    }
+
+    /// The translation and the sorted root indices of `modifiers` when they
+    /// all move by one translation.
+    fn uniform_move_of(
+        &self,
+        modifiers: &HashMap<Uuid, skia::Matrix>,
+    ) -> Option<(skia::Matrix, Vec<usize>)> {
+        let mut matrices = modifiers.values();
+        let matrix = *matrices.next()?;
+        if !math::is_move_only_matrix(&matrix) || matrices.any(|other| *other != matrix) {
+            return None;
+        }
+        let mut roots: Vec<usize> = modifiers
+            .keys()
+            .filter_map(|id| self.uuid_to_idx.get(id).copied())
+            .collect();
+        roots.sort_unstable();
+        Some((matrix, roots))
+    }
+
     fn moves_with_parent(&self, id: &Uuid) -> bool {
         let Some(&idx) = self.uuid_to_idx.get(id) else {
             return false;
@@ -392,6 +477,7 @@ impl ShapesPoolImpl {
     }
 
     pub fn set_structure(&mut self, structure: HashMap<Uuid, Vec<StructureEntry>>) {
+        self.uniform_move = None;
         // Convert HashMap<Uuid, V> to HashMap<usize, V> using indices
         // Initialize the cache cells for affected shapes
         let mut structure_with_idx =
@@ -415,6 +501,7 @@ impl ShapesPoolImpl {
     }
 
     pub fn set_scale_content(&mut self, scale_content: HashMap<Uuid, f32>) {
+        self.uniform_move = None;
         // Convert HashMap<Uuid, V> to HashMap<usize, V> using indices
         // Initialize the cache cells for affected shapes
         let mut scale_content_with_idx =
@@ -450,6 +537,22 @@ impl ShapesPoolImpl {
     /// geometry.
     pub fn clear_transform_modifiers(&mut self) {
         if self.modifiers.is_empty() {
+            return;
+        }
+
+        if let Some(last) = self.uniform_move.as_mut() {
+            // A snapped drag clears the modifiers before it propagates each
+            // move: set aside what the last move expanded to, for the next
+            // move of the same roots.
+            let mut modified_shape_cache = std::mem::take(&mut self.modified_shape_cache);
+            for cell in modified_shape_cache.values_mut() {
+                *cell = OnceCell::new();
+            }
+            last.parked = Some(ParkedMove {
+                modifiers: std::mem::take(&mut self.modifiers),
+                modified_shape_cache,
+                modifier_uuids: std::mem::take(&mut self.modifier_uuids),
+            });
             return;
         }
 
@@ -509,6 +612,7 @@ impl ShapesPoolImpl {
             modified_shape_cache: IdMap::default(),
             modifiers: IdMap::default(),
             modifier_uuids: Vec::new(),
+            uniform_move: None,
             structure: IdMap::default(),
             scale_content: IdMap::default(),
         }
@@ -600,6 +704,9 @@ impl Clone for ShapesPoolImpl {
             modified_shape_cache: IdMap::default(),
             modifiers: self.modifiers.clone(),
             modifier_uuids: self.modifier_uuids.clone(),
+            // A move of the same roots only resets the cache entries it
+            // finds, and the clone starts without any.
+            uniform_move: None,
             structure: self.structure.clone(),
             scale_content: self.scale_content.clone(),
         }
@@ -692,6 +799,137 @@ mod tests {
 
         assert_eq!(pool.get_modifier(&mask), Some(&translate));
         assert_eq!(pool.get_modifier(&content), Some(&translate));
+    }
+
+    #[test]
+    fn moving_the_same_roots_again_moves_their_descendants_again() {
+        let (mut pool, parent, child) = pool_with_parent_and_child();
+        pool.get_mut(&child)
+            .expect("child")
+            .set_selrect(0.0, 0.0, 5.0, 5.0);
+        pool.set_modifiers(HashMap::from([(
+            parent,
+            skia::Matrix::translate((10.0, 0.0)),
+        )]));
+        assert_eq!(pool.get(&child).expect("child").selrect.left, 10.0);
+
+        let next = skia::Matrix::translate((20.0, 3.0));
+        pool.set_modifiers(HashMap::from([(parent, next)]));
+
+        assert_eq!(pool.get_modifier(&parent), Some(&next));
+        assert_eq!(pool.get_modifier(&child), Some(&next));
+        let moved = pool.get(&child).expect("child").selrect;
+        assert_eq!((moved.left, moved.top), (20.0, 3.0));
+    }
+
+    #[test]
+    fn a_move_after_the_tree_changes_reaches_the_new_shapes() {
+        let (mut pool, parent, child) = pool_with_parent_and_child();
+        pool.set_modifiers(HashMap::from([(
+            parent,
+            skia::Matrix::translate((10.0, 0.0)),
+        )]));
+        let grandchild = Uuid::new_v4();
+        pool.add_shape(grandchild).set_parent(child);
+        pool.get_mut(&child).expect("child").add_child(grandchild);
+
+        let next = skia::Matrix::translate((20.0, 0.0));
+        pool.set_modifiers(HashMap::from([(parent, next)]));
+
+        assert_eq!(pool.get_modifier(&grandchild), Some(&next));
+    }
+
+    #[test]
+    fn a_move_of_other_roots_leaves_the_previous_ones() {
+        let (mut pool, parent, child) = pool_with_parent_and_child();
+        pool.set_modifiers(HashMap::from([(
+            parent,
+            skia::Matrix::translate((10.0, 0.0)),
+        )]));
+
+        let next = skia::Matrix::translate((20.0, 0.0));
+        pool.set_modifiers(HashMap::from([(child, next)]));
+
+        assert_eq!(pool.get_modifier(&parent), None);
+        assert_eq!(pool.get_modifier(&child), Some(&next));
+    }
+
+    #[test]
+    fn a_move_after_cleaning_the_modifiers_expands_again() {
+        let (mut pool, parent, child) = pool_with_parent_and_child();
+        let translate = skia::Matrix::translate((10.0, 0.0));
+        pool.set_modifiers(HashMap::from([(parent, translate)]));
+        pool.clean_all();
+
+        pool.set_modifiers(HashMap::from([(parent, translate)]));
+
+        assert_eq!(pool.get_modifier(&child), Some(&translate));
+        assert_eq!(pool.get(&child).expect("child").selrect.left, 10.0);
+    }
+
+    #[test]
+    fn a_snapped_drag_moves_the_descendants_after_each_clear() {
+        let (mut pool, parent, child) = pool_with_parent_and_child();
+        pool.get_mut(&child)
+            .expect("child")
+            .set_selrect(0.0, 0.0, 5.0, 5.0);
+        pool.set_modifiers(HashMap::from([(
+            parent,
+            skia::Matrix::translate((10.0, 0.0)),
+        )]));
+        assert_eq!(pool.get(&child).expect("child").selrect.left, 10.0);
+
+        // Each move of a snapped drag propagates from the shapes as stored.
+        pool.clear_transform_modifiers();
+        assert_eq!(pool.get_modifier(&child), None);
+        assert_eq!(pool.get(&child).expect("child").selrect.left, 0.0);
+        assert!(pool.modifier_ids().is_empty());
+
+        let next = skia::Matrix::translate((20.0, 3.0));
+        pool.set_modifiers(HashMap::from([(parent, next)]));
+
+        assert_eq!(pool.get_modifier(&child), Some(&next));
+        let moved = pool.get(&child).expect("child").selrect;
+        assert_eq!((moved.left, moved.top), (20.0, 3.0));
+        assert_eq!(pool.modifier_ids(), &[parent]);
+    }
+
+    #[test]
+    fn a_move_after_a_clear_and_a_change_expands_again() {
+        let (mut pool, parent, child) = pool_with_parent_and_child();
+        pool.set_modifiers(HashMap::from([(
+            parent,
+            skia::Matrix::translate((10.0, 0.0)),
+        )]));
+        pool.clear_transform_modifiers();
+        let grandchild = Uuid::new_v4();
+        pool.add_shape(grandchild).set_parent(child);
+        pool.get_mut(&child).expect("child").add_child(grandchild);
+
+        let next = skia::Matrix::translate((20.0, 0.0));
+        pool.set_modifiers(HashMap::from([(parent, next)]));
+
+        assert_eq!(pool.get_modifier(&grandchild), Some(&next));
+    }
+
+    #[test]
+    fn a_clone_moves_the_descendants_again() {
+        let (mut pool, parent, child) = pool_with_parent_and_child();
+        pool.get_mut(&child)
+            .expect("child")
+            .set_selrect(0.0, 0.0, 5.0, 5.0);
+        pool.set_modifiers(HashMap::from([(
+            parent,
+            skia::Matrix::translate((10.0, 0.0)),
+        )]));
+        let mut clone = pool.clone();
+
+        clone.set_modifiers(HashMap::from([(
+            parent,
+            skia::Matrix::translate((20.0, 0.0)),
+        )]));
+
+        assert_eq!(clone.get(&child).expect("child").selrect.left, 20.0);
     }
 
     #[test]
