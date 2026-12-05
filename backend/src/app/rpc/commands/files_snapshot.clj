@@ -14,6 +14,7 @@
    [app.common.time :as ct]
    [app.db :as db]
    [app.db.sql :as-alias sql]
+   [app.features.board-space :as feat.board-space]
    [app.features.fdata :as fdata]
    [app.features.file-snapshots :as fsnap]
    [app.features.logical-deletion :as ldel]
@@ -56,7 +57,7 @@
    ::sm/params schema:get-file-snapshot
    ::sm/result files/schema:file-with-permissions
    ::db/transaction true}
-  [cfg {:keys [::rpc/profile-id file-id id]}]
+  [cfg {:keys [::rpc/profile-id file-id id] :as params}]
   (let [perms (perms/get-file-read-permissions cfg profile-id file-id)]
     (files/check-read-permissions! perms)
     (let [snapshot (fsnap/get-snapshot cfg file-id id)]
@@ -106,7 +107,9 @@
             (assoc :migrations (:migrations file))
             (assoc :revn (:revn file))
             (assoc :vern (rand-int 100000))
-            (assoc :permissions perms))))))
+            (assoc :permissions perms)
+            ;; A version saved in another space than the client works in
+            (as-> $ (feat.board-space/for-client cfg $ params)))))))
 
 (def ^:private schema:create-file-snapshot
   [:map

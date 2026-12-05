@@ -662,12 +662,10 @@
       (ex/raise :type :validation :code :unknown-debug-fault :hint fault))))
 
 (defn- process-changes
-  "Applies `changes` to file `data`. Changes of a board-space client are
-  applied in board space and written back as page space."
+  "Applies `changes` to file `data`, converting the touched containers
+  when the client works in another space than the data is stored in."
   [cfg data changes]
-  (if (::board-space cfg)
-    (board-space/process-changes data changes)
-    (cpc/process-changes data changes)))
+  (board-space/process-changes data changes (true? (::board-space cfg))))
 
 (defn- apply-changes
   "Applies and validates `changes`. With the `debug-save-faults` flag, a

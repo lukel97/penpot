@@ -10,6 +10,7 @@
    [app.common.data :as d]
    [app.common.exceptions :as ex]
    [app.common.features :as cfeat]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.migrations :as fmg]
    [app.common.logging :as l]
    [app.common.schema :as sm]
@@ -18,6 +19,7 @@
    [app.config :as cf]
    [app.db :as db]
    [app.db.sql :as-alias sql]
+   [app.features.board-space :as board-space]
    [app.features.fdata :as fdata]
    [app.features.file-changes :as fchanges]
    [app.jobs :as jobs]
@@ -69,10 +71,13 @@
   ;; `fd.storage_object_id` is load-bearing: `restore!` hands this map to
   ;; `update-file!` so the previous main object is touched before the row is
   ;; replaced. Removing it would leave the old blob unreclaimed with no error.
+  ;; `f.features` names the space the live file is stored in, which the
+  ;; restored data keeps.
   "SELECT f.id,
           f.revn,
           f.modified_at,
           f.deleted_at,
+          f.features,
           fd.backend AS backend,
           fd.metadata AS metadata,
           fd.storage_object_id AS storage_object_id
@@ -348,6 +353,29 @@
         (db/get-update-count)
         (pos?))))
 
+(defn- applied-migrations
+  "The migrations applied to the data of `snapshot`. When the snapshot
+  has them stored, we reuse them; if not, we take a safest set of
+  migrations as starting point. This is because, at the time of
+  implementing snapshots, migrations were not taken into account so we
+  need to make this backward compatible in some way."
+  [snapshot]
+  (or (:migrations snapshot)
+      (fmg/generate-migrations-from-version 67)))
+
+(defn- get-team-features
+  "The features enabled for the team of file `file-id`: the ones on its
+  row and the global ones that need no migration."
+  [cfg file-id]
+  (let [team (-> (db/get-with-sql cfg ["SELECT t.features
+                                          FROM team t
+                                          JOIN project p ON p.team_id = t.id
+                                          JOIN file f ON f.project_id = p.id
+                                         WHERE f.id = ?" file-id])
+                 (update :features db/decode-pgarray #{})
+                 (update :features cfeat/migrate-legacy-features))]
+    (cfeat/get-team-enabled-features cf/flags team)))
+
 (defn restore!
   [{:keys [::db/conn] :as cfg} file-id snapshot-id]
   (let [lock-sql (str sql:get-minimal-file " FOR UPDATE OF f SKIP LOCKED")
@@ -358,7 +386,9 @@
                 :code :file-locked
                 :hint "the file is currently locked by another operation, retry later"))
 
-    (let [file (d/update-when row :metadata fdata/decode-metadata)
+    (let [file (-> row
+                   (d/update-when :metadata fdata/decode-metadata)
+                   (d/update-when :features db/decode-pgarray #{}))
           vern (rand-int Integer/MAX_VALUE)
 
           ;; We reuse the main connection here for storage operations
@@ -384,30 +414,20 @@
                   :label (:label snapshot)
                   :file-id file-id))
 
-      (let [;; If the snapshot has applied migrations stored, we reuse
-            ;; them, if not, we take a safest set of migrations as
-            ;; starting point. This is because, at the time of
-            ;; implementing snapshots, migrations were not taken into
-            ;; account so we need to make this backward compatible in
-            ;; some way.
-            migrations
-            (or (:migrations snapshot)
-                (fmg/generate-migrations-from-version 67))
+      (let [migrations
+            (applied-migrations snapshot)
 
             ;; 2.20 only: old snapshots can contain pointers even after
             ;; the team has stopped using the feature.
-            team
-            (-> (db/get-with-sql cfg ["SELECT t.features
-                                         FROM team t
-                                         JOIN project p ON p.team_id = t.id
-                                         JOIN file f ON f.project_id = p.id
-                                        WHERE f.id = ?" file-id])
-                (update :features db/decode-pgarray #{})
-                (update :features cfeat/migrate-legacy-features))
-
             pointer-enabled?
-            (contains? (cfeat/get-team-enabled-features cf/flags team)
-                       "fdata/pointer-map")
+            (contains? (get-team-features cfg file-id) "fdata/pointer-map")
+
+            ;; The file keeps the space it is stored in: storing it
+            ;; converts the restored data when the version was saved in
+            ;; the other space, to new fragments. The version and its
+            ;; fragments stay as they are.
+            features
+            (board-space/keep-file-space (:features snapshot) file)
 
             file
             (-> file
@@ -418,7 +438,23 @@
                 (assoc :version (:version snapshot))
                 (assoc :has-media-trimmed false)
                 (assoc :modified-at (:modified-at snapshot))
-                (assoc :features (:features snapshot)))
+                (assoc :features features))
+
+            ;; Converting reads the current format (a stale `:frame-id`
+            ;; would place a shape in the wrong board), so a version that
+            ;; storing converts gets its pending migrations first, in its
+            ;; own space, as a file being migrated does on read. A version
+            ;; with none is converted as it is, as a read serves it.
+            ;; Without `::fmg/migrated`, which names only the migrations
+            ;; that just ran, the reset below stores every one it has.
+            file
+            (if (and (board-space/needs-conversion? file)
+                     (fmg/need-migration? file))
+              (fdata/with-pointers cfg
+                (let [file (fdata/realize cfg file)]
+                  (-> (fmg/migrate-file file (delay (bfc/get-resolved-file-libraries cfg file)))
+                      (vary-meta dissoc ::fmg/migrated))))
+              file)
 
             file
             (if pointer-enabled?
@@ -525,3 +561,122 @@
     (fdata/with-pointers cfg
       (->> (db/plan conn [sql:get-snapshots file-id] {:fetch-size 1})
            (transduce xform f init)))))
+
+;; --- MIGRATION TO BOARD SPACE
+
+;; It lives here and not in `app.features.board-space`: this namespace
+;; and `app.binfile.common`, which a migration needs, both require that
+;; one.
+
+;; Every saved version of a file and its data row, without the data,
+;; locked against a rename, a lock or a purge while the migration
+;; rewrites them.
+(def ^:private sql:lock-versions
+  "SELECT c.id,
+          c.features,
+          fd.created_at,
+          fd.modified_at,
+          fd.deleted_at,
+          fd.metadata,
+          fd.storage_object_id
+     FROM file_change AS c
+     JOIN file_data AS fd ON (fd.file_id = c.file_id
+                              AND fd.id = c.id
+                              AND fd.type = 'snapshot')
+    WHERE c.file_id = ?
+      AND c.label IS NOT NULL
+    ORDER BY c.created_at
+      FOR UPDATE")
+
+(def ^:private sql:get-version
+  (str sql:snapshots " AND c.file_id = ? AND c.id = ?"))
+
+(defn- get-version
+  "Saved version `id` of file `file-id` with its data decoded, visible or
+  not."
+  [cfg file-id id]
+  (->> (db/get-with-sql cfg [sql:get-version file-id id] {::db/remove-deleted false})
+       (decode-snapshot)
+       (fdata/resolve-file-data cfg)
+       (fdata/decode-file-data cfg)))
+
+(defn- migrate-version-to-board-space
+  "Rewrites the saved version of `row` (see `sql:lock-versions`) as its
+  own board-space copy. Its data is realized from its own pointers and
+  gets its pending migrations in page space, since the conversion
+  places each shape by its `:frame-id` (`0041-repair-stale-frame-ids`
+  repairs a stale one). Storing it converts it (`bfc/encode-file`) to
+  new fragments, under the file as every fragment is, that no other
+  data reads. The version keeps its row, dates and metadata; its
+  features gain `fdata/board-space` and its migrations are the ones its
+  data now has. The fragments it read before are left to `file-gc`.
+
+  With `pointer-map?` false, as for a team that stopped using
+  `fdata/pointer-map`, the version is stored without fragments and
+  without that feature, as a restore would store it."
+  [cfg file-id pointer-map? {:keys [id storage-object-id metadata] :as row}]
+  (let [version (get-version cfg file-id id)
+        file    (fdata/with-pointers cfg
+                  (let [file (fdata/realize cfg {:id file-id
+                                                 :features (set (:features version))
+                                                 :migrations (applied-migrations version)
+                                                 :version (:version version)
+                                                 :data (:data version)})]
+                    (if (fmg/need-migration? file)
+                      (fmg/migrate-file file (delay (bfc/get-resolved-file-libraries cfg file)))
+                      file)))
+        file    (cond-> (update file :features conj cfbs/feature)
+                  (not pointer-map?)
+                  (update :features disj "fdata/pointer-map" "storage/pointer-map"))
+        data    (fdata/with-tracked
+                  (:data (bfc/encode-file cfg file)))]
+
+    (fdata/upsert! cfg (cond-> {:id id
+                                :file-id file-id
+                                :type "snapshot"
+                                :storage-object-id storage-object-id
+                                :data data
+                                :created-at (:created-at row)
+                                :modified-at (:modified-at row)
+                                :deleted-at (:deleted-at row)}
+                         (some? metadata)
+                         (assoc :metadata (fdata/decode-metadata metadata))))
+
+    (db/update! cfg :file-change
+                {:features (into-array (:features file))
+                 :migrations (into-array (:migrations file))
+                 :version (:version file)
+                 ;; the watermark of the partition delta passes
+                 :updated-at (ct/now)}
+                {:file-id file-id :id id}
+                {::db/return-keys false})))
+
+(defn migrate-to-board-space
+  "Stores file `file-id` and each of its saved versions in board space,
+  all or nothing: it joins the transaction of `cfg` or runs its own.
+  The file is stored as one that gains `fdata/board-space` (its pending
+  migrations applied, then converted to new fragments when it is
+  stored), and each version stored in page space becomes its own
+  board-space copy (see `migrate-version-to-board-space`). A restore
+  then has nothing to convert, and the fragments the file and its
+  versions shared are left to `file-gc`. A file or version already in
+  board space stays as it is."
+  [cfg file-id]
+  (db/tx-run! cfg
+              (fn [{:keys [::db/conn] :as cfg}]
+                ;; Saves take the advisory lock before the row lock
+                (db/xact-lock! conn file-id)
+                (let [file (bfc/get-file cfg file-id
+                                         :lock-for-update? true
+                                         :include-deleted? true)]
+                  (when-not (and (contains? (:features file) cfbs/feature)
+                                 (board-space/stored? file))
+                    (bfc/update-file! cfg (-> (fdata/realize cfg file)
+                                              (update :features conj cfbs/feature)))))
+                (let [pointer-map? (contains? (get-team-features cfg file-id)
+                                              "fdata/pointer-map")]
+                  (doseq [row (db/exec! conn [sql:lock-versions file-id])
+                          :when (not (contains? (db/decode-pgarray (:features row) #{})
+                                                cfbs/feature))]
+                    (migrate-version-to-board-space cfg file-id pointer-map? row)))
+                nil)))

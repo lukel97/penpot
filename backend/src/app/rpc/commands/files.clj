@@ -11,6 +11,7 @@
    [app.common.data.macros :as dm]
    [app.common.exceptions :as ex]
    [app.common.features :as cfeat]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.helpers :as cfh]
    [app.common.files.migrations :as fmg]
    [app.common.files.stats :as cfs]
@@ -215,18 +216,14 @@
         ;; frontends that does not support pointer-map resolution
         ;; mechanism; this just resolves the pointers on backend and
         ;; return a complete file
-        ;;
-        ;; A board-space client gets its pages realized too, so they are
-        ;; converted here instead of on each fragment fetch.
         (if (and (contains? (:features file) "fdata/pointer-map")
-                 (or (not (contains? (:features params) "fdata/pointer-map"))
-                     (feat.board-space/requested? params)))
+                 (not (contains? (:features params) "fdata/pointer-map")))
           (feat.fdata/realize-pointers cfg file)
           file)
 
-        (if (feat.board-space/requested? params)
-          (feat.board-space/file->board-space file)
-          file)
+        ;; A file stored in another space than the client works in is
+        ;; realized and converted, so the client fetches no fragment.
+        (feat.board-space/for-client cfg file params)
 
         ;; `fdata/objects-map` is not negotiated: the feature is
         ;; consolidated and every client decodes `ObjectsMap` through its
@@ -473,7 +470,12 @@
                 (let [page (dm/get-in file [:data :pages-index resolved-page-id])]
                   (if (pmap/pointer-map? page)
                     (deref page)
-                    page)))]
+                    page)))
+
+        ;; Renderers read page geometry
+        page  (cond-> page
+                (feat.board-space/stored? file)
+                (update :objects cfbs/objects->page-space))]
 
     (when-not perms
       (ex/raise :type :not-found

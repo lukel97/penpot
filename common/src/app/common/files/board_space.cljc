@@ -8,12 +8,14 @@
   "Conversion of whole containers and file data between page space and
   board space (see `app.common.geom.board-space`).
 
-  Files are stored with page-space geometry. Clients that work in board
-  space get their data converted where it is served, and their changes
-  are applied to board-space data and written back as page space.
-  Data held in board space carries `[:options :board-space]`, so code
-  that applies changes, such as the rebase of moved shapes in
-  `:mov-objects`, knows which space it works in."
+  A file with the `feature` stores its geometry in board space, other
+  files in page space. When a client works in the other space, its data
+  is converted where it is served, and its changes are applied in its
+  space and written back in the file's (`write-back-objects`,
+  `write-back-board`). Data held in board space carries
+  `[:options :board-space]`, so code that applies changes, such as the
+  rebase of moved shapes in `:mov-objects`, knows which space it works
+  in."
   (:require
    [app.common.data.macros :as dm]
    [app.common.files.helpers :as cfh]
@@ -27,7 +29,8 @@
 #?(:clj (set! *warn-on-reflection* true))
 
 (def feature
-  "Client feature: the client works with board-space geometry."
+  "File and client feature: a file with it stores board-space geometry,
+  and a client that declares it works in board space."
   "fdata/board-space")
 
 (defn board-space-data?
@@ -535,6 +538,50 @@
                     result
                     (dm/get-prop (get objects id) :shapes)))]
     (persistent! (walk (transient []) frame-id))))
+
+(defn write-back-board
+  "Board-space `stored` objects updated with the changes that took their
+  page-space version `before` to `after`, the other way round from
+  `write-back-objects`. Changed shapes are converted to the space their board
+  has after the changes, and so are the shapes stored in the space of a
+  board whose space changed, since they keep their page position. A
+  changed shape that is neither, and whose geometry and frame did not
+  change, keeps its stored geometry. Every other shape keeps its stored
+  value."
+  [stored before after]
+  (let [changed   (persistent!
+                   (reduce-kv (fn [result id shape]
+                                (if (identical? shape (get before id))
+                                  result
+                                  (conj! result id)))
+                              (transient [])
+                              after))
+        removed   (persistent!
+                   (reduce-kv (fn [result id _]
+                                (if (contains? after id)
+                                  result
+                                  (conj! result id)))
+                              (transient [])
+                              before))
+        followers (reduce (fn [result id]
+                            (if (board-moved? (get before id) (get after id))
+                              (into result (frame-member-ids after id))
+                              result))
+                          #{}
+                          changed)
+        cache     (frame-cache)
+        write     (fn [result id]
+                    (let [shape (get after id)]
+                      (assoc result id
+                             (if (and (not (contains? followers id))
+                                      (= (dm/get-prop (get before id) :frame-id)
+                                         (dm/get-prop shape :frame-id))
+                                      (same-geometry? (get before id) shape))
+                               (with-stored-geometry shape (get stored id))
+                               (gbs/transform-geometry shape (frame-page-space after shape cache))))))
+        result    (reduce write stored changed)
+        result    (reduce write result (remove (set changed) followers))]
+    (reduce dissoc result removed)))
 
 (defn get-rebase-matrix
   "Matrix that moves a shape stored in the space of board `from-id` to

@@ -24,6 +24,7 @@
    [app.common.weak :as weak]
    [app.config :as cf]
    [app.db :as db]
+   [app.features.board-space :as board-space]
    [app.features.fdata :as fdata]
    [app.features.file-migrations :as fmigr]
    [app.loggers.audit :as-alias audit]
@@ -849,7 +850,11 @@
           ;; all of them, not only the applied
           (vary-meta dissoc ::fmg/migrated)))))
 
-(defn- encode-file
+(defn encode-file
+  "`file` as it is stored: its data in the space its features name
+  (`board-space/sync-storage`), its pages and components wrapped as its
+  features ask, then encoded. Writes the fragment of each new or changed
+  pointer, under the file `:id`; an unchanged one keeps its fragment."
   [cfg {:keys [id features] :as file}]
   ;; One tracked set for both steps. Wrapping objects can produce a pointer
   ;; (a loaded page whose fragment holds plain objects, i.e. a fragment
@@ -857,7 +862,11 @@
   ;; same pass that wraps the pages, not rely on `enable-pointer-map`
   ;; tracking it afterwards.
   (binding [pmap/*tracked* (pmap/create-tracked :inherit true)]
-    (let [file (if (and (contains? features "fdata/objects-map")
+    (let [;; The data follows the file features: a file that just gained
+          ;; or lost `fdata/board-space` is converted here, once
+          file (board-space/sync-storage cfg file)
+
+          file (if (and (contains? features "fdata/objects-map")
                         (:data file))
                  (fdata/enable-objects-map file)
                  file)

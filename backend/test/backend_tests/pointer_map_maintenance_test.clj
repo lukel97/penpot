@@ -443,11 +443,14 @@
           (maintenance/retire-pointer-maps th/*system*)
           (t/is (not (contains? (set (.getArray ^java.sql.Array (:features (th/db-get :team {:id team-id}))))
                                 "fdata/pointer-map")))
+          ;; A page-space client: the preview is compared with the
+          ;; stored data
           (let [preview (th/command! {::th/type :get-file-snapshot
                                       ::rpc/profile-id (:id profile)
                                       :file-id id
                                       :id snap-id
-                                      :features cfeat/supported-features})]
+                                      :features (disj cfeat/supported-features
+                                                      "fdata/board-space")})]
             (t/is (nil? (:error preview)))
             (t/is (= expected (get-in preview [:result :data]))))
           (t/is (empty? (fdata/get-used-pointer-ids
