@@ -36,6 +36,7 @@
    [common-tests.files-migrations-0040-test]
    [common-tests.files-migrations-0041-test]
    [common-tests.files-migrations-test]
+   [common-tests.files-page-view-test]
    [common-tests.files.changes-builder-test]
    [common-tests.files.comp-processors-test]
    [common-tests.files.helpers-test]
@@ -156,6 +157,7 @@
    'common-tests.data-test
    'common-tests.exceptions-test
    'common-tests.files-board-space-test
+   'common-tests.files-page-view-test
    'common-tests.files-builder-test
    #?(:cljs 'common-tests.fonts-test)
    #?(:cljs 'common-tests.render-wasm.modifiers-test)
