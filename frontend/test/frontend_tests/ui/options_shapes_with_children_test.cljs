@@ -11,6 +11,7 @@
   (:require
    [app.common.data :as d]
    [app.common.geom.rect :as grc]
+   [app.common.types.shape-tree :as ctst]
    [app.common.uuid :as uuid]
    [app.main.ui.workspace.sidebar.options :as options]
    [cljs.test :as t :include-macros true]))
@@ -65,3 +66,38 @@
 
 (t/deftest no-previous-shapes-change-the-styles
   (t/is (false? (same-styles? nil []))))
+
+(def ^:private next-shapes-with-children
+  @#'options/next-shapes-with-children)
+
+(defn- indexed
+  "`objects` as the page index gives them, with a structure epoch."
+  ([objects]
+   (indexed objects nil))
+  ([objects previous]
+   (-> {:pages-index {:page {:objects objects}}}
+       (ctst/update-object-indices :page
+                                   (when previous {:pages-index {:page {:objects previous}}})
+                                   (when previous
+                                     [{:type :mod-obj :page-id :page :id (first (keys objects))
+                                       :operations [{:type :set :attr :x :val 0}]}]))
+       (get-in [:pages-index :page :objects]))))
+
+(t/deftest shapes-with-children-are-kept-while-the-structure-epoch-holds
+  (let [board    (uuid/next)
+        rect     (uuid/next)
+        selected (d/ordered-set board)
+        objects  (indexed {board (shape board :frame :shapes [rect])
+                           rect  (shape rect :rect)})
+        state    (next-shapes-with-children nil objects selected)
+        moved    (indexed (assoc-in objects [board :x] 50) objects)]
+    (t/is (= [board rect] (mapv :id (:shapes state))))
+    (t/testing "a geometry change keeps the state without a walk"
+      (t/is (identical? state (next-shapes-with-children state moved selected))))
+    (t/testing "another selection walks again"
+      (t/is (= [rect] (mapv :id (:shapes (next-shapes-with-children state moved (d/ordered-set rect)))))))
+    (t/testing "a new epoch walks again"
+      (let [restyled (indexed (assoc-in objects [rect :fills] [{:fill-color "#ff0000"}]))
+            next     (next-shapes-with-children state restyled selected)]
+        (t/is (not (identical? state next)))
+        (t/is (= [{:fill-color "#ff0000"}] (:fills (second (:shapes next)))))))))

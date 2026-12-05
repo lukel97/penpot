@@ -126,11 +126,19 @@
               redo-changes)
 
             apply-changes
-            (fn [fdata]
-              (let [fdata (cpc/process-changes fdata undo-changes false)
+            (fn [previous]
+              (let [fdata (cpc/process-changes previous undo-changes false)
                     fdata (cpc/process-changes fdata redo-changes false)
-                    pids (into #{} xf:map-page-id redo-changes)]
-                (reduce #(ctst/update-object-indices %1 %2) fdata pids)))]
+                    pids  (into #{} xf:map-page-id redo-changes)
+                    ;; What each page went through, so its index can
+                    ;; tell when only geometry changed
+                    page-changes
+                    (group-by :page-id (concat undo-changes redo-changes))]
+                (reduce (fn [fdata page-id]
+                          (ctst/update-object-indices fdata page-id previous
+                                                      (get page-changes page-id)))
+                        fdata
+                        pids)))]
 
         (if (and (not ignore-wasm?) (features/active-feature? state "render-wasm/v1"))
           ;; Update the wasm model

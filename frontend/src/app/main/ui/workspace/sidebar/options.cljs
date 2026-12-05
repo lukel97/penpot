@@ -11,6 +11,7 @@
    [app.common.data.macros :as dm]
    [app.common.files.helpers :as cfh]
    [app.common.geom.shapes :as gsh]
+   [app.common.types.shape-tree :as ctst]
    [app.common.types.shape.layout :as ctl]
    [app.main.data.helpers :as dsh]
    [app.main.data.workspace :as udw]
@@ -141,6 +142,21 @@
                false))
            true))))
 
+(defn- next-shapes-with-children
+  "The shapes of `selected` and their descendants in `objects`, given
+  `previous`, the state of the last call. While the objects keep the
+  structure epoch of the previous ones, only geometry changed: the
+  previous shapes stay and no subtree is walked."
+  [previous objects selected]
+  (let [epoch (ctst/structure-epoch objects)]
+    (if (and (some? epoch)
+             (identical? epoch (:epoch previous))
+             (= selected (:selected previous)))
+      previous
+      (let [shapes (get-shapes-with-children objects selected)
+            shapes (if (same-styles? (:shapes previous) shapes) (:shapes previous) shapes)]
+        {:epoch epoch :selected selected :shapes shapes}))))
+
 (defn- editing-existing-path?
   "Whether the path `edition` is being edited. The shape can leave the
   page while its edit state stays, e.g. deleted by another user or undone;
@@ -212,11 +228,11 @@
 
         shapes-with-children
         (mf/with-memo [deferred-selected deferred-objects]
-          (let [previous (mf/ref-val shapes-with-children*)
-                shapes   (get-shapes-with-children deferred-objects deferred-selected)
-                shapes   (if (same-styles? previous shapes) previous shapes)]
-            (mf/set-ref-val! shapes-with-children* shapes)
-            shapes))
+          (let [state (next-shapes-with-children (mf/ref-val shapes-with-children*)
+                                                 deferred-objects
+                                                 deferred-selected)]
+            (mf/set-ref-val! shapes-with-children* state)
+            (:shapes state)))
 
         total-selected
         (count selected)]

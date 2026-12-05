@@ -173,3 +173,71 @@
     (t/is (= b (ctt/top-nested-frame objects inside-c #{c})))
     (t/is (= b (ctt/top-nested-frame objects inside-c #(= % c))))
     (t/is (= a (ctt/top-nested-frame objects inside-c #(contains? #{b c} %))))))
+
+;; --- Structure epochs
+
+(t/deftest geometry-only-changes-set-geometry-or-regroup
+  (let [id (uuid/next)]
+    (t/is (ctt/geometry-only-changes?
+           [{:type :mod-obj :id id :operations [{:type :set :attr :x :val 10}
+                                                {:type :set :attr :selrect :val nil}]}
+            {:type :reg-objects :shapes [id]}]))
+    (t/is (not (ctt/geometry-only-changes?
+                [{:type :mod-obj :id id :operations [{:type :set :attr :fills :val []}]}]))
+          "a style")
+    (t/is (not (ctt/geometry-only-changes?
+                [{:type :mod-obj :id id :operations [{:type :set-touched :touched nil}]}]))
+          "touched flags")
+    (t/is (not (ctt/geometry-only-changes? [{:type :add-obj :id id}]))
+          "a new shape")
+    (t/is (not (ctt/geometry-only-changes? [{:type :mov-objects :shapes [id]}]))
+          "a move in the tree")))
+
+(defn- page-file
+  [objects]
+  {:pages-index {:page {:objects objects}}})
+
+(defn- page-objects
+  [file]
+  (get-in file [:pages-index :page :objects]))
+
+(t/deftest page-index-keeps-the-epoch-through-geometry-changes
+  (let [{:keys [a]} board-ids
+        file      (page-file (page-space-boards))
+        file      (ctt/update-object-indices file :page)
+        moved     (update file :pages-index update :page update :objects
+                          assoc-in [a :x] 10)
+        geometry  [{:type :mod-obj :id a :operations [{:type :set :attr :x :val 10}]}]
+        style     [{:type :mod-obj :id a :operations [{:type :set :attr :fills :val []}]}]
+        epoch     (ctt/structure-epoch (page-objects file))]
+    #?(:cljs
+       (do
+         (t/is (some? epoch))
+         (t/testing "geometry changes keep the epoch"
+           (t/is (identical? epoch (ctt/structure-epoch
+                                    (page-objects (ctt/update-object-indices moved :page file geometry))))))
+         (t/testing "other changes start a new one"
+           (t/is (not (identical? epoch (ctt/structure-epoch
+                                         (page-objects (ctt/update-object-indices moved :page file style)))))))
+         (t/testing "without changes, a new one"
+           (t/is (not (identical? epoch (ctt/structure-epoch
+                                         (page-objects (ctt/update-object-indices moved :page)))))))
+         (t/testing "objects changed outside the index have none"
+           (t/is (nil? (ctt/structure-epoch (page-objects moved))))))
+       :clj
+       (t/is (nil? epoch) "the backend keeps no epochs"))))
+
+(t/deftest memoize-structure-runs-again-on-a-new-epoch
+  (let [{:keys [a]} board-ids
+        calls     (atom 0)
+        f         (ctt/memoize-structure (fn [objects] (swap! calls inc) (count objects)))
+        file      (ctt/update-object-indices (page-file (page-space-boards)) :page)
+        moved     (update file :pages-index update :page update :objects
+                          assoc-in [a :x] 10)
+        geometry  [{:type :mod-obj :id a :operations [{:type :set :attr :x :val 10}]}]
+        style     [{:type :mod-obj :id a :operations [{:type :set :attr :fills :val []}]}]]
+    (f (page-objects file))
+    (f (page-objects (ctt/update-object-indices moved :page file geometry)))
+    (t/is (= #?(:cljs 1 :clj 2) @calls) "geometry changes reuse the result")
+    (f (page-objects (ctt/update-object-indices moved :page file style)))
+    (t/is (= #?(:cljs 2 :clj 3) @calls))))
