@@ -698,6 +698,101 @@ mod tests {
         ));
     }
 
+    fn cached_extrect(state: &State, id: &Uuid) -> Option<Rect> {
+        *state.shapes.get(id).expect("shape").extrect_cache.borrow()
+    }
+
+    /// The extrect of `id` computed again, with every cache dropped.
+    fn fresh_extrect(state: &State, id: &Uuid) -> Rect {
+        let mut fresh = State::new();
+        fresh.init_shapes_pool(8);
+        for shape_id in state.subtree_ids(&Uuid::nil()) {
+            let mut shape = state.shapes.get_raw(&shape_id).expect("shape").clone();
+            shape.invalidate_extrect();
+            *fresh.shapes.add_shape(shape_id) = shape;
+        }
+        fresh
+            .shapes
+            .get(id)
+            .expect("shape")
+            .extrect(&fresh.shapes, 1.0)
+    }
+
+    fn move_board(state: &mut State, board: Uuid, next: Rect) {
+        state.use_shape(board);
+        state.touch_board_contents(|shape| Shape::space_matrix_for(&next, &shape.transform));
+        state.current_shape_mut().expect("board").set_selrect(
+            next.left,
+            next.top,
+            next.right,
+            next.bottom,
+        );
+        state.refresh_current_board_contents();
+    }
+
+    #[test]
+    fn moving_a_board_moves_the_cached_extrects_of_its_contents() {
+        let (mut state, [board, rect, nested, inner]) = nested_state();
+        state.set_board_space(true);
+        for id in [rect, nested, inner] {
+            state
+                .shapes
+                .get(&id)
+                .expect("shape")
+                .extrect(&state.shapes, 1.0);
+        }
+        move_board(
+            &mut state,
+            board,
+            Rect::from_xywh(150.0, 80.0, 200.0, 100.0),
+        );
+        for id in [rect, nested, inner] {
+            let cached = cached_extrect(&state, &id).expect("the move keeps the cache");
+            assert!(rect_close(cached, fresh_extrect(&state, &id)));
+        }
+        assert!(rect_close(
+            cached_extrect(&state, &inner).expect("inner"),
+            Rect::from_xywh(191.0, 82.0, 3.0, 4.0)
+        ));
+    }
+
+    #[test]
+    fn rotating_a_board_drops_the_cached_extrects_of_its_contents() {
+        let (mut state, [board, rect, _, _]) = nested_state();
+        state.set_board_space(true);
+        state
+            .shapes
+            .get(&rect)
+            .expect("rect")
+            .extrect(&state.shapes, 1.0);
+        state.use_shape(board);
+        let rotation = Matrix::new_all(0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+        let board_selrect = state.shapes.get(&board).expect("board").selrect;
+        assert!(state.touch_board_contents(|_| Shape::space_matrix_for(&board_selrect, &rotation)));
+        state
+            .current_shape_mut()
+            .expect("board")
+            .set_transform(0.0, 1.0, -1.0, 0.0, 0.0, 0.0);
+        state.refresh_current_board_contents();
+        assert_eq!(cached_extrect(&state, &rect), None);
+    }
+
+    #[test]
+    fn a_move_modifier_moves_the_cached_extrect() {
+        let (mut state, [_, rect, _, _]) = nested_state();
+        state.set_board_space(true);
+        let shape = state.shapes.get(&rect).expect("rect").clone();
+        shape.extrect(&state.shapes, 1.0);
+        let moved = shape.transformed(Some(&Matrix::translate((5.0, 3.0))), None);
+        assert!(rect_close(
+            moved
+                .extrect_cache
+                .borrow()
+                .expect("the move keeps the cache"),
+            Rect::from_xywh(115.0, 73.0, 30.0, 40.0)
+        ));
+    }
+
     #[test]
     fn growing_a_board_from_its_far_corner_keeps_its_contents() {
         let (mut state, [board, _, _, _]) = nested_state();

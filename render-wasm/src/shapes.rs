@@ -1308,12 +1308,26 @@ impl Shape {
         !self.transform.is_identity() || self.board_matrix.is_some()
     }
 
+    /// Sets the world matrix of the space the shape is stored in. When
+    /// the new matrix only translates the old one, as when its board
+    /// moves, the cached extrect moves with it: the whole subtree under a
+    /// moved board moves by the same offset, so the children it joins stay
+    /// inside it.
     pub fn set_board_matrix(&mut self, matrix: Option<Matrix>) {
         let matrix = matrix.filter(|m| !m.is_identity());
-        if self.board_matrix != matrix {
-            self.board_matrix = matrix;
-            self.invalidate_bounds();
-            self.invalidate_extrect();
+        if self.board_matrix == matrix {
+            return;
+        }
+        let offset = translation_between(self.board_matrix.as_ref(), matrix.as_ref());
+        self.board_matrix = matrix;
+        self.invalidate_bounds();
+        match offset {
+            Some((tx, ty)) => {
+                if let Some(rect) = self.extrect_cache.borrow_mut().as_mut() {
+                    rect.offset((tx, ty));
+                }
+            }
+            None => self.invalidate_extrect(),
         }
     }
 
@@ -2349,6 +2363,26 @@ fn rect_contains_with_margin(outer: math::Rect, inner: math::Rect, margin: f32) 
         && inner.top >= outer.top - margin
         && inner.right <= outer.right + margin
         && inner.bottom <= outer.bottom + margin
+}
+
+/// The offset that takes `from` to `to` when the two board matrices, with
+/// `None` for the identity, differ only in their translation.
+fn translation_between(from: Option<&Matrix>, to: Option<&Matrix>) -> Option<(f32, f32)> {
+    let identity = Matrix::default();
+    let from = from.unwrap_or(&identity);
+    let to = to.unwrap_or(&identity);
+    let same_linear_part = from.scale_x() == to.scale_x()
+        && from.skew_x() == to.skew_x()
+        && from.skew_y() == to.skew_y()
+        && from.scale_y() == to.scale_y()
+        && !from.has_perspective()
+        && !to.has_perspective();
+    same_linear_part.then(|| {
+        (
+            to.translate_x() - from.translate_x(),
+            to.translate_y() - from.translate_y(),
+        )
+    })
 }
 
 #[cfg(test)]
