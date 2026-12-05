@@ -253,12 +253,14 @@
   [:x :y :width :height :selrect :points :transform :transform-inverse
    :rotation :flip-x :flip-y :content :position-data :svg-viewbox])
 
-(defn- same-geometry?
+(defn same-geometry?
+  "True when `a` and `b` hold the very same geometry values."
   [a b]
   (every? (fn [k] (identical? (get a k) (get b k))) geometry-keys))
 
-(defn- with-stored-geometry
-  "`shape` with the geometry of `stored`, its page-space version."
+(defn with-stored-geometry
+  "`shape` with the geometry of `stored`, the same shape in another
+  space."
   [shape stored]
   (reduce (fn [shape k]
             (if (contains? stored k)
@@ -337,6 +339,26 @@
                    (dissoc result id)))
                result
                before)))
+
+(defn frame-member-ids
+  "Ids stored in the space of board `frame-id`: its descendants, down to
+  and including nested boards."
+  [objects frame-id]
+  (letfn [(walk [result id]
+            (reduce (fn [result child-id]
+                      (let [child (get objects child-id)]
+                        (cond
+                          (nil? child)
+                          result
+
+                          (gbs/board? child)
+                          (conj! result child-id)
+
+                          :else
+                          (walk (conj! result child-id) child-id))))
+                    result
+                    (dm/get-prop (get objects id) :shapes)))]
+    (persistent! (walk (transient []) frame-id))))
 
 (defn get-rebase-matrix
   "Matrix that moves a shape stored in the space of board `from-id` to

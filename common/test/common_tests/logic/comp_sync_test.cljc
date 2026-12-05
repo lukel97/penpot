@@ -13,6 +13,7 @@
    [app.common.geom.shapes :as gsh]
    [app.common.logic.libraries :as cll]
    [app.common.logic.shapes :as cls]
+   [app.common.math :as mth]
    [app.common.path-names :as cpn]
    [app.common.test-helpers.components :as thc]
    [app.common.test-helpers.compositions :as tho]
@@ -1228,6 +1229,47 @@
     (t/is (not= (geometry main-group) (geometry main-group')))
     (t/is (= (:shapes main-group) (:shapes main-group'')))
     (t/is (= (geometry main-group) (geometry main-group'')))))
+
+(t/deftest test-sync-inverse-moves-the-contents-of-a-moved-board
+  ;; The main is on another page than its copy. Moving a board of the
+  ;; copy with its contents moves the board of the main, and its contents
+  ;; keep their place inside it.
+  (let [;; ==== Setup
+        file         (-> (thf/sample-file :file1 :page-label :page1)
+                         (tho/add-frame :main-root :x 50 :y 50 :width 200 :height 200)
+                         (tho/add-frame :main-board :parent-label :main-root
+                                        :x 70 :y 70 :width 100 :height 100)
+                         (tho/add-rect :main-child :parent-label :main-board
+                                       :x 80 :y 80 :width 10 :height 10)
+                         (thc/make-component :component1 :main-root)
+                         (thf/add-sample-page :page2)
+                         (thc/instantiate-component :component1 :copy-root
+                                                    :children-labels [:copy-board :copy-child]))
+        main-board   (ths/get-shape file :main-board :page-label :page1)
+        main-child   (ths/get-shape file :main-child :page-label :page1)
+
+        ;; ==== Action
+        file         (tho/move-shape-tree file :copy-board (gpt/point 20 0))
+        container    (ctn/make-container (thf/current-page file) :page)
+        changes      (-> (pcb/empty-changes)
+                         (pcb/with-container container)
+                         (cll/generate-sync-shape-inverse (:data file)
+                                                          {(:id file) file}
+                                                          container
+                                                          (thi/id :copy-root)))
+        file'        (thf/apply-changes file changes)
+        file''       (thf/apply-undo-changes file' changes)
+
+        ;; ==== Get
+        main-board'  (ths/get-shape file' :main-board :page-label :page1)
+        main-child'  (ths/get-shape file' :main-child :page-label :page1)
+        main-child'' (ths/get-shape file'' :main-child :page-label :page1)]
+
+    ;; ==== Check
+    (t/is (mth/close? 20 (- (:x main-board') (:x main-board))))
+    (t/is (mth/close? (- (:x main-child) (:x main-board))
+                      (- (:x main-child') (:x main-board'))))
+    (t/is (mth/close? (:x main-child) (:x main-child'')))))
 
 (defn- run-sync-inverse
   "Run the inverse sync on `shape-tag`, which has been renamed to an

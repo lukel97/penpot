@@ -263,3 +263,10 @@
     (t/is (= #{(:nested ids) rect-id} (set (keys local))))
     (t/is (points-close? (get page-objects rect-id)
                          (cfbs/shape->page-space objects' (get objects' rect-id))))))
+
+(t/deftest frame-member-ids-stop-at-nested-boards
+  (let [objects (page-space-objects)]
+    (t/is (= #{(:in-board ids) (:nested ids)}
+             (set (cfbs/frame-member-ids objects (:board ids)))))
+    (t/is (= [(:in-nested ids)] (cfbs/frame-member-ids objects (:nested ids))))
+    (t/is (= [] (cfbs/frame-member-ids objects (:other ids))))))

@@ -8,9 +8,12 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.changes :as cfc]
    [app.common.files.helpers :as cfh]
+   [app.common.files.page-view :as cfpv]
    [app.common.files.tokens :as cfo]
+   [app.common.geom.board-space :as gbs]
    [app.common.geom.matrix :as gmt]
    [app.common.geom.point :as gpt]
    [app.common.geom.rect :as grc]
@@ -100,26 +103,53 @@
     (vary-meta changes assoc ::component-id (:id container))))
 
 (defn with-objects
+  "Sets the objects the builder works on. Given a page view of
+  board-space objects (`cfpv/page-objects`), the builder works in page
+  space: update functions see page-space shapes, and the shapes and
+  values it writes are converted to the space of their boards."
   [changes objects]
-  (let [fdata (ctf/make-file-data (uuid/next) uuid/zero)
-        fdata (assoc-in fdata [:pages-index uuid/zero :objects] objects)]
+  (let [page-view? (cfpv/page-objects? objects)
+        fdata      (ctf/make-file-data (uuid/next) uuid/zero)
+        fdata      (cond-> (assoc-in fdata [:pages-index uuid/zero :objects]
+                                     (cfpv/stored-objects objects))
+                     page-view?
+                     (assoc-in [:options :board-space] true))]
     (vary-meta changes assoc
                ::file-data fdata
+               ::page-view page-view?
+               ::applied-changes-count 0)))
+
+(defn with-stored-objects
+  "Sets board-space `objects` the builder works on as they are stored:
+  update functions see and return shapes in the space of their boards,
+  and nothing is converted."
+  [changes objects]
+  (let [fdata (ctf/make-file-data (uuid/next) uuid/zero)
+        fdata (-> (assoc-in fdata [:pages-index uuid/zero :objects]
+                            (cfpv/stored-objects objects))
+                  (assoc-in [:options :board-space] true))]
+    (vary-meta changes assoc
+               ::file-data fdata
+               ::page-view false
                ::applied-changes-count 0)))
 
 (defn with-file-data
+  "Sets the file data the builder works on. With board-space data the
+  builder works in page space, as `with-objects` does with a page view."
   [changes fdata]
   (let [page-id (::page-id (meta changes))
-        fdata (assoc-in fdata [:pages-index uuid/zero]
-                        (get-in fdata [:pages-index page-id]))]
+        fdata   (cfpv/stored-data fdata)
+        fdata   (assoc-in fdata [:pages-index uuid/zero]
+                          (get-in fdata [:pages-index page-id]))]
     (vary-meta changes assoc
                ::file-data fdata
+               ::page-view (cfbs/board-space-data? fdata)
                ::applied-changes-count 0)))
 
 (defn with-library-data
   [changes data]
   (vary-meta changes assoc
-             ::library-data data))
+             ::library-data (cfpv/stored-data data)))
 
 (defn amend-last-change
   "Modify the last redo-changes added with an update function."
@@ -177,10 +207,37 @@
    (contains? (meta changes) ::file-data)
    "Call (with-file-data) before using this function"))
 
-(defn lookup-objects
+(defn page-view?
+  "True when the builder works in page space over board-space objects."
+  [changes]
+  (true? (::page-view (meta changes))))
+
+(defn on-container?
+  "True when the builder holds the objects of `container`, a page or a
+  component, and writes its changes."
+  [changes container]
+  (let [mdata (meta changes)]
+    (and (contains? mdata ::file-data)
+         (some? (get container :id))
+         (= (get container :id)
+            (if (cfh/page? container)
+              (get mdata ::page-id)
+              (get mdata ::component-id))))))
+
+(defn lookup-stored-objects
+  "The builder objects as they are stored."
   [changes]
   (let [data (::file-data (meta changes))]
     (dm/get-in data [:pages-index uuid/zero :objects])))
+
+(defn lookup-objects
+  "The builder objects; a page view of them when the builder works in
+  page space."
+  [changes]
+  (let [objects (lookup-stored-objects changes)]
+    (if (page-view? changes)
+      (cfpv/page-objects objects)
+      objects)))
 
 (defn apply-changes-local
   [changes & {:keys [apply-to-library?]}]
@@ -238,7 +295,7 @@
 (defn add-page
   [changes {:keys [id] :as page}]
   (-> changes
-      (update :redo-changes conj {:type :add-page :id id :page page})
+      (update :redo-changes conj {:type :add-page :id id :page (cfpv/stored-container page)})
       (update :undo-changes conj {:type :del-page :id id})
       (apply-changes-local)))
 
@@ -350,7 +407,7 @@
     (assert (some? page-id) "page must have a valid :id")
     (-> changes
         (update :redo-changes conj {:type :del-page :id page-id})
-        (update :undo-changes conj {:type :add-page :id page-id :page page})
+        (update :undo-changes conj {:type :add-page :id page-id :page (cfpv/stored-container page)})
         (apply-changes-local))))
 
 (defn move-page
@@ -449,11 +506,15 @@
   ([changes obj {:keys [index ignore-touched] :or {index ::undefined ignore-touched false}}]
    (assert-page-id! changes)
    (assert-objects! changes)
-   (let [obj (cond-> (cts/check-shape obj)
-               (not= index ::undefined)
-               (assoc ::index index))
+   (let [objects (lookup-objects changes)
+         obj     (cond-> (cts/check-shape obj)
+                   (not= index ::undefined)
+                   (assoc ::index index)
 
-         objects (lookup-objects changes)
+                   ;; Shapes come with page-space geometry
+                   (page-view? changes)
+                   (as-> $ (cfpv/to-stored objects $)))
+
          parent  (get objects (:parent-id obj))
 
          add-change
@@ -570,75 +631,308 @@
       (let [attrs (or attrs (d/concat-set (keys object) (keys new-obj)))]
         (filter (partial changed? object new-obj) attrs)))))
 
+(defn- update-shapes-plain
+  [changes ids update-fn {:keys [attrs ignore-geometry? ignore-touched with-objects?]}]
+  (let [page-id      (::page-id (meta changes))
+        component-id (::component-id (meta changes))
+        objects      (lookup-objects changes)
+
+        generate-operations
+        (fn [attrs old new]
+          (loop [rops  []
+                 uops  '()
+                 attrs (seq attrs)]
+            (if-let [attr (first attrs)]
+              (let [old-val (get old attr)
+                    new-val (get new attr)
+                    changed? (not= old-val new-val)
+
+                    rops
+                    (cond-> rops
+                      changed?
+                      (conj  {:type :set :attr attr :val new-val
+                              :ignore-geometry ignore-geometry?
+                              :ignore-touched ignore-touched}))
+
+                    uops
+                    (cond-> uops
+                      changed?
+                      (conj  {:type :set :attr attr :val old-val
+                              :ignore-touched true}))]
+
+                (recur rops uops (rest attrs)))
+              [rops uops])))
+
+        update-shape
+        (fn [changes id]
+          (let [old-obj (get objects id)
+                new-obj (if with-objects? (update-fn old-obj objects) (update-fn old-obj))]
+            (if (= old-obj new-obj)
+              changes
+              (let [[rops uops] (-> (or attrs (d/concat-set (keys old-obj) (keys new-obj)))
+                                    (generate-operations old-obj new-obj))
+
+                    uops        (cond-> uops
+                                  (seq uops)
+                                  (conj {:type :set-touched :touched (:touched old-obj)}))
+
+                    change      (cond-> {:type :mod-obj :id id}
+                                  (some? page-id)
+                                  (assoc :page-id page-id)
+
+                                  (some? component-id)
+                                  (assoc :component-id component-id))]
+
+                (cond-> changes
+                  (seq rops)
+                  (update :redo-changes conj (assoc change :operations rops))
+
+                  (seq uops)
+                  (update :undo-changes conj (assoc change :operations (vec uops))))))))]
+
+    (-> (reduce update-shape changes ids)
+        (apply-changes-local))))
+
+;; --- Page-space updates over board-space objects
+
+(def ^:private geometry-attrs
+  [:x :y :width :height :selrect :points :transform :transform-inverse :rotation
+   :flip-x :flip-y :content :position-data :svg-viewbox])
+
+(def ^:private geometry-attr-set
+  (set geometry-attrs))
+
+(defn geometry-attr?
+  "True when `attr` holds geometry of `shape`: `:content` only does for
+  paths and bools."
+  [shape attr]
+  (and (contains? geometry-attr-set attr)
+       (or (not= attr :content)
+           (contains? #{:path :bool} (get shape :type)))))
+
+(defn- board-moved?
+  "True when the page-space board `new` has another space than `old`."
+  [old new]
+  (not (and (identical? (get old :selrect) (get new :selrect))
+            (identical? (get old :transform) (get new :transform)))))
+
+(defn- update-shapes-page-view
+  "`update-shapes` for a builder that works in page space over
+  board-space objects. `update-fn` sees and returns page-space shapes;
+  the operations carry the values stored in the space of each shape's
+  board.
+
+  Every shape gets its new page-space shape from the objects as they
+  were before the batch, and is stored in the space its board has
+  after it. When a board in `ids` moves, the shapes inside it that are
+  not in `ids` keep their page position, so their stored values change,
+  unless `move-frame-contents` is set: then they move with the board
+  and need no operation.
+
+  A shape's geometry attrs are written together, and only when one of
+  them really changed: a tolerance drops the float error of moving
+  values between spaces. An operation whose page value did not change
+  only keeps a shape in place while its board moves, so it neither
+  counts as a geometry change nor touches."
+  [changes ids update-fn {:keys [attrs ignore-geometry? ignore-touched with-objects? move-frame-contents]}]
+  (let [page-id      (::page-id (meta changes))
+        component-id (::component-id (meta changes))
+        stored       (lookup-stored-objects changes)
+        objects      (cfpv/page-objects stored)
+
+        updates
+        (into []
+              (comp (distinct)
+                    (keep (fn [id]
+                            (when-let [old-obj (get objects id)]
+                              (let [new-obj (if with-objects?
+                                              (update-fn old-obj objects)
+                                              (update-fn old-obj))]
+                                [id old-obj new-obj])))))
+              ids)
+
+        new-by-id
+        (into {} (map (fn [[id _ new-obj]] [id new-obj])) updates)
+
+        attr-set
+        (some-> attrs set)
+
+        writes-attr?
+        (fn [attr]
+          (or (nil? attr-set) (contains? attr-set attr)))
+
+        writes-space?
+        (or (writes-attr? :selrect) (writes-attr? :transform))
+
+        worlds
+        (volatile! {})
+
+        new-world
+        (fn new-world [frame-id depth]
+          (if (or (nil? frame-id) (= frame-id uuid/zero) (> depth 256))
+            nil
+            (let [cached (get @worlds frame-id ::none)]
+              (if (not= cached ::none)
+                cached
+                (let [frame  (get stored frame-id)
+                      result (cond
+                               (not (cfh/frame-shape? frame))
+                               nil
+
+                               ;; A page-space board: its space is its world
+                               (and writes-space?
+                                    (contains? new-by-id frame-id)
+                                    (board-moved? (get objects frame-id) (get new-by-id frame-id)))
+                               (gbs/space-matrix (get new-by-id frame-id))
+
+                               move-frame-contents
+                               (gbs/multiply (new-world (get frame :frame-id) (inc depth))
+                                             (gbs/space-matrix frame))
+
+                               :else
+                               (cfpv/frame-world objects frame-id))]
+                  (vswap! worlds assoc frame-id result)
+                  result)))))
+
+        change-for
+        (fn [id]
+          (cond-> {:type :mod-obj :id id}
+            (some? page-id)
+            (assoc :page-id page-id)
+
+            (some? component-id)
+            (assoc :component-id component-id)))
+
+        ;; `old-page` and `new-page` are the page-space shapes, or nil for
+        ;; a shape kept in place while its board moves
+        generate-operations
+        (fn [attrs old new old-page new-page scale ignore-geometry ignore-touched]
+          (let [geometry-changed?
+                (some (fn [attr]
+                        (and (geometry-attr? new attr)
+                             (not (cfpv/geometry-close? attr (get old attr) (get new attr) scale))))
+                      attrs)]
+            (loop [rops  []
+                   uops  '()
+                   attrs (seq attrs)]
+              (if-let [attr (first attrs)]
+                (let [old-val   (get old attr)
+                      new-val   (get new attr)
+                      geometry? (geometry-attr? new attr)
+                      changed?  (and (or geometry-changed? (not geometry?))
+                                     (not= old-val new-val))
+                      moved?    (and geometry?
+                                     (some? new-page)
+                                     (not= (get old-page attr) (get new-page attr)))]
+                  (recur (cond-> rops
+                           changed?
+                           (conj {:type :set :attr attr :val new-val
+                                  :ignore-geometry (if (or moved? (not geometry?)) ignore-geometry true)
+                                  :ignore-touched (if (or moved? (not geometry?)) ignore-touched true)}))
+                         (cond-> uops
+                           changed?
+                           (conj {:type :set :attr attr :val old-val
+                                  :ignore-touched true}))
+                         (rest attrs)))
+                [rops uops]))))
+
+        add-operations
+        (fn [changes id rops uops old-touched]
+          (let [uops (cond-> uops
+                       (seq uops)
+                       (conj {:type :set-touched :touched old-touched}))]
+            (cond-> changes
+              (seq rops)
+              (update :redo-changes conj (assoc (change-for id) :operations rops))
+
+              (seq uops)
+              (update :undo-changes conj (assoc (change-for id) :operations (vec uops))))))
+
+        update-shape
+        (fn [changes [id old-obj new-obj]]
+          (let [old-stored (get stored id)
+                frame-id   (if (and (writes-attr? :frame-id)
+                                    (not= (get new-obj :frame-id) (get old-obj :frame-id)))
+                             (get new-obj :frame-id)
+                             (get old-stored :frame-id))
+                old-world  (cfpv/frame-world objects (get old-stored :frame-id))
+                world      (new-world frame-id 0)
+                same-world (and (= frame-id (get old-stored :frame-id))
+                                (cfpv/same-matrix? world old-world))]
+            (if (and (identical? old-obj new-obj) same-world)
+              changes
+              (let [new-stored  (if (and same-world (cfbs/same-geometry? old-obj new-obj))
+                                  ;; Untouched geometry keeps its stored value
+                                  (cfbs/with-stored-geometry new-obj old-stored)
+                                  (gbs/transform-geometry new-obj (gbs/inverse world)))
+                    scale       (cfpv/matrix-scale world old-world)
+                    [rops uops] (generate-operations (or attrs (d/concat-set (keys old-stored) (keys new-stored)))
+                                                     old-stored new-stored old-obj new-obj scale
+                                                     (boolean ignore-geometry?) ignore-touched)]
+                (add-operations changes id rops uops (:touched old-stored))))))
+
+        ;; Shapes inside a moved board that keep their page position
+        compensate-board
+        (fn [changes [id old-obj _]]
+          (if (or move-frame-contents
+                  (= id uuid/zero)
+                  (not (cfh/frame-shape? old-obj)))
+            changes
+            (let [old-world (cfpv/frame-world objects id)
+                  world     (new-world id 0)]
+              (if (cfpv/same-matrix? old-world world)
+                changes
+                (let [mtx   (gbs/multiply (gbs/inverse world) old-world)
+                      scale (cfpv/matrix-scale old-world world)]
+                  (reduce
+                   (fn [changes member-id]
+                     (let [member (get stored member-id)]
+                       (if (or (contains? new-by-id member-id)
+                               (not= id (get member :frame-id)))
+                         changes
+                         (let [moved       (gbs/transform-geometry member mtx)
+                               [rops uops] (generate-operations geometry-attrs member moved nil nil scale true true)]
+                           (add-operations changes member-id rops uops (:touched member))))))
+                   changes
+                   (cfbs/frame-member-ids stored id)))))))]
+
+    (as-> changes $
+      (reduce update-shape $ updates)
+      (reduce compensate-board $ updates)
+      (apply-changes-local $))))
+
 (defn update-shapes
   "Calculate the changes and undos to be done when a function is applied to a
-  single object"
+  single object.
+
+  When the builder works in page space over board-space objects (see
+  `with-objects`), `update-fn` sees page-space shapes and
+  `move-frame-contents` makes the contents of a moved board follow it
+  (see `update-shapes-page-view`)."
   ([changes ids update-fn]
    (update-shapes changes ids update-fn nil))
 
-  ([changes ids update-fn {:keys [attrs ignore-geometry? ignore-touched with-objects?]
+  ([changes ids update-fn {:keys [attrs ignore-geometry? ignore-touched with-objects? move-frame-contents]
                            :or {ignore-geometry? false ignore-touched false with-objects? false}}]
    (assert-container-id! changes)
    (assert-objects! changes)
-   (let [page-id      (::page-id (meta changes))
-         component-id (::component-id (meta changes))
-         objects      (lookup-objects changes)
-
-         generate-operations
-         (fn [attrs old new]
-           (loop [rops  []
-                  uops  '()
-                  attrs (seq attrs)]
-             (if-let [attr (first attrs)]
-               (let [old-val (get old attr)
-                     new-val (get new attr)
-                     changed? (not= old-val new-val)
-
-                     rops
-                     (cond-> rops
-                       changed?
-                       (conj  {:type :set :attr attr :val new-val
-                               :ignore-geometry ignore-geometry?
-                               :ignore-touched ignore-touched}))
-
-                     uops
-                     (cond-> uops
-                       changed?
-                       (conj  {:type :set :attr attr :val old-val
-                               :ignore-touched true}))]
-
-                 (recur rops uops (rest attrs)))
-               [rops uops])))
-
-         update-shape
-         (fn [changes id]
-           (let [old-obj (get objects id)
-                 new-obj (if with-objects? (update-fn old-obj objects) (update-fn old-obj))]
-             (if (= old-obj new-obj)
-               changes
-               (let [[rops uops] (-> (or attrs (d/concat-set (keys old-obj) (keys new-obj)))
-                                     (generate-operations old-obj new-obj))
-
-                     uops        (cond-> uops
-                                   (seq uops)
-                                   (conj {:type :set-touched :touched (:touched old-obj)}))
-
-                     change      (cond-> {:type :mod-obj :id id}
-                                   (some? page-id)
-                                   (assoc :page-id page-id)
-
-                                   (some? component-id)
-                                   (assoc :component-id component-id))]
-
-                 (cond-> changes
-                   (seq rops)
-                   (update :redo-changes conj (assoc change :operations rops))
-
-                   (seq uops)
-                   (update :undo-changes conj (assoc change :operations (vec uops))))))))]
-
-     (-> (reduce update-shape changes ids)
-         (apply-changes-local)))))
+   (let [options {:attrs            attrs
+                  :ignore-geometry? ignore-geometry?
+                  :ignore-touched   ignore-touched
+                  :with-objects?    with-objects?}]
+     (if (page-view? changes)
+       ;; The ids of shapes the builder does not hold get `update-fn` of
+       ;; nil written as it is, as a page-space file writes them.
+       (let [stored  (lookup-stored-objects changes)
+             missing (into [] (remove #(contains? stored %)) ids)]
+         (cond-> (update-shapes-page-view changes ids update-fn
+                                          ;; Built anew: some callers pass a vector of
+                                          ;; attrs in place of the options map, which
+                                          ;; destructures to the defaults.
+                                          (assoc options :move-frame-contents move-frame-contents))
+           (seq missing)
+           (update-shapes-plain missing update-fn options)))
+       (update-shapes-plain changes ids update-fn options)))))
 
 (defn- add-remove-objects-changes
   [changes page-id objects ids {:keys [ignore-touched allow-altering-copies]
@@ -653,9 +947,18 @@
                   ignore-touched
                   (assoc :ignore-touched true))))
 
+        ;; Undo restores the shape as stored
+        stored (cfpv/stored-objects objects)
+
+        ;; Undo runs the list from its head: deepest first here puts boards
+        ;; back before their contents, which are stored in their space
+        undo-ids (if (cfpv/page-objects? objects)
+                   (sort-by (fn [id] (- (count (cfh/get-parent-ids objects id)))) (vec ids))
+                   ids)
+
         add-undo-change-shape
         (fn [change-set id]
-          (let [shape (get objects id)]
+          (let [shape (get stored id)]
             (cond-> change-set
               (some? shape)
               (conj {:type :add-obj
@@ -688,7 +991,7 @@
         (update :redo-changes #(reduce add-redo-change % ids))
         (update :undo-changes #(as-> % $
                                  (reduce add-undo-change-parent $ ids)
-                                 (reduce add-undo-change-shape $ ids))))))
+                                 (reduce add-undo-change-shape $ undo-ids))))))
 
 (defn remove-objects
   ([changes ids] (remove-objects changes ids nil))
@@ -781,8 +1084,10 @@
   (assert-page-id! changes)
   (assert-objects! changes)
   (-> changes
+      ;; Groups and bools share the board of their children, so they are
+      ;; resized in the space their children are stored in.
       (add-resize-parents-changes (::page-id (meta changes))
-                                  (lookup-objects changes)
+                                  (lookup-stored-objects changes)
                                   ids)
       (apply-changes-local)))
 
@@ -1253,12 +1558,15 @@
     changes))
 
 (defn get-library-data
+  "The library data after the changes so far, read with page geometry."
   [changes]
-  (::library-data (meta changes)))
+  (cfpv/page-data (::library-data (meta changes))))
 
 (defn get-objects
+  "The builder objects after the changes so far; a page view of them
+  when the builder works in page space."
   [changes]
-  (dm/get-in (::file-data (meta changes)) [:pages-index uuid/zero :objects]))
+  (lookup-objects changes))
 
 (defn get-page
   [changes]
