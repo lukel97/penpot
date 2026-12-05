@@ -135,17 +135,20 @@
 (defn- store-font-buffer
   [font-data font-array-buffer font-url emoji? fallback?]
   (when (wasm/live?)
-    (font-api/store {:family-id (:family-id-buffer font-data)
-                     :weight    (:weight font-data)
-                     :style     (:style font-data)
-                     :emoji     emoji?
-                     :fallback  fallback?}
-                    font-array-buffer)
-    (store-font-url font-data font-url)
-    (clear-font-storage-failure! font-data)
-    ;; Reported after the store call: subscribers react by measuring text.
-    (rx/push! font-stored-stream (font-data-key font-data))
-    true))
+    (let [face {:family-id (:family-id-buffer font-data)
+                :weight    (:weight font-data)
+                :style     (:style font-data)
+                :emoji     emoji?
+                :fallback  fallback?}]
+      (font-api/store face font-array-buffer)
+      ;; WASM drops bytes it cannot read as a font: the face is stored
+      ;; only once WASM has it.
+      (when (font-api/registered? face)
+        (store-font-url font-data font-url)
+        (clear-font-storage-failure! font-data)
+        ;; Reported after the store call: subscribers react by measuring text.
+        (rx/push! font-stored-stream (font-data-key font-data))
+        true))))
 
 ;; Tracks every font face waiting on each shared request.
 (def fetching (atom {}))
@@ -217,6 +220,13 @@
            (->> (http/send! {:method :get
                              :uri font-url
                              :response-type :buffer})
+                ;; An error status has no font in its body
+                (rx/mapcat
+                 (fn [response]
+                   (if (http/success? response)
+                     (rx/of response)
+                     (rx/throw (ex-info "font request failed"
+                                        {:status (:status response)})))))
                 (rx/map
                  (fn [{:keys [body]}]
                    (let [requests (take-font-fetches! font-url)]
