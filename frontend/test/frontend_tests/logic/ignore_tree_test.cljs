@@ -54,3 +54,21 @@
         rect-id (last (copy-ids objects))
         tree    (ignore-tree objects [rect-id])]
     (t/is (false? (get tree rect-id)))))
+
+(defn- members-ignore-tree
+  [objects moved-ids]
+  (let [move       (gmt/translate-matrix (gpt/point 10 20))
+        transforms (zipmap moved-ids (repeat move))]
+    (dwm/calculate-ignore-tree-wasm transforms objects (#'dwm/cached-transform transforms)
+                                    {:members-only true})))
+
+(t/deftest a-board-moved-in-board-space-walks-no-content
+  (let [objects (setup)
+        tree    (members-ignore-tree objects [(cthi/id :board)])]
+    (t/is (empty? tree) "the copies inside the board are not written")))
+
+(t/deftest a-copy-moved-in-board-space-keeps-its-root-untouched
+  (let [objects (setup)
+        root-id (cthi/id :copy2-root)
+        tree    (members-ignore-tree objects [root-id])]
+    (t/is (= {root-id true} tree))))
