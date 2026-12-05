@@ -34,7 +34,9 @@
          (filter (fn [[_ data]] (seq data))))))
 
 (defn make-remove-snap
-  "Creates a filter for the snap data. Used to disable certain layouts"
+  "Creates a filter for the snap data. Used to disable certain layouts.
+  `filter-shapes`, a set of ids or a predicate on ids, gives the shapes
+  whose snap points are left out."
   [layout filter-shapes objects focus]
 
   (fn [{:keys [type id frame-id]}]
@@ -52,7 +54,7 @@
                (not (contains? focus frame-id))))
 
       :else
-      (or (contains? filter-shapes id)
+      (or (filter-shapes id)
           (not (contains? layout :dynamic-alignment))
           (and (d/not-empty? focus)
                (not (cpf/is-in-focus? objects focus id)))))))

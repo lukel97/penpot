@@ -12,6 +12,7 @@
    [app.common.geom.shapes :as gsh]
    [app.common.geom.snap :as sp]
    [app.common.types.shape.layout :as ctl]
+   [app.main.refs :as refs]
    [app.main.snap :as snap]
    [beicon.v2.core :as rx]
    [rumext.v2 :as mf]))
@@ -156,15 +157,38 @@
                         :point point
                         :zoom zoom}])]))
 
+(defn- selection-member-fn
+  "A predicate on shape ids: true for the `selected` shapes and the
+  shapes inside them. Answers are cached by id."
+  [objects selected]
+  (let [cache (js/Map.)]
+    (fn [id]
+      (let [key    (str id)
+            cached (.get cache key)]
+        (if (some? cached)
+          cached
+          (let [result (or (contains? selected id)
+                           (some #(contains? selected %)
+                                 (cfh/get-parent-ids objects id))
+                           false)]
+            (.set cache key result)
+            result))))))
+
 (mf/defc snap-points*
   {::mf/wrap [mf/memo]}
-  [{:keys [layout zoom objects base-objects selected page-id drawing focus]}]
+  [{:keys [layout zoom objects selected page-id drawing focus]}]
   (dm/assert! (set? selected))
   (let [shapes  (into [] (keep (d/getf objects)) selected)
 
+        ;; Asked of the shapes near the pointer only, on the tree as
+        ;; stored: listing the contents of a large selection up front
+        ;; would read every shape through the page view
+        stored-objects
+        (mf/deref refs/workspace-stored-page-objects)
+
         filter-shapes
-        (mf/with-memo [base-objects selected]
-          (into #{} (mapcat #(cfh/get-children-ids-with-self base-objects %)) selected))
+        (mf/with-memo [stored-objects selected]
+          (selection-member-fn stored-objects selected))
 
         remove-snap-base?
         (mf/with-memo [layout filter-shapes objects focus]

@@ -219,6 +219,7 @@
    [frontend-tests.ui.shape-filters-test]
    [frontend-tests.ui.shortcuts-labels-test]
    [frontend-tests.ui.sidebar-scroll-test]
+   [frontend-tests.ui.snap-points-test]
    [frontend-tests.ui.sortable-auto-scroll-test]
    [frontend-tests.ui.static-test]
    [frontend-tests.ui.stroke-menu-test]
@@ -478,6 +479,7 @@
    'frontend-tests.ui.options-path-editing-test
    'frontend-tests.ui.options-shapes-with-children-test
    'frontend-tests.ui.frame-grid-test
+   'frontend-tests.ui.snap-points-test
    'frontend-tests.ui.organization-team-switch-test
    'frontend-tests.ui.mcp-authorize-test
    'frontend-tests.ui.routes-test
