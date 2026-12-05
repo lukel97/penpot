@@ -53,22 +53,14 @@
 
 (defn- get-snap
   [coord shapes page-id remove-snap zoom]
-  (let [bounds (gsh/shapes->rect shapes)
-        frame-id  (snap/snap-frame-id shapes)]
-
-    (->> (rx/of bounds)
-         (rx/merge-map
-          (fn [bounds]
-            (->> (sp/rect->snap-points bounds)
-                 (map #(vector frame-id %)))))
-
-         (rx/merge-map
-          (fn [[frame-id point]]
-            (->> (snap/get-snap-points page-id frame-id remove-snap zoom point coord)
-                 (rx/map #(mapcat second %))
-                 (rx/map #(map :pt %))
-                 (rx/map #(vector point % coord)))))
-         (rx/reduce conj []))))
+  (let [bounds   (gsh/shapes->rect shapes)
+        frame-id (snap/snap-frame-id shapes)
+        points   (sp/rect->snap-points bounds)]
+    (->> (snap/get-snap-points page-id frame-id remove-snap zoom points coord)
+         (rx/map (fn [results]
+                   (mapv (fn [[point snaps]]
+                           [point (map :pt (mapcat second snaps)) coord])
+                         results))))))
 
 (defn- flip
   "Function that reverses the x/y coordinates to their counterpart"
