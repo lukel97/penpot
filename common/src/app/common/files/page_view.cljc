@@ -462,7 +462,8 @@
           cached #?(:cljs (.get ^js worlds frame-id)
                     :clj (.get ^ConcurrentHashMap worlds frame-id))]
       (if (some? cached)
-        (if (identical? cached ::identity) nil cached)
+        ;; CLJS keywords are not interned: compare by name
+        (if (#?(:cljs keyword-identical? :clj identical?) cached ::identity) nil cached)
         (let [overrides (.-overrides view)
               result
               (if (contains? overrides frame-id)
