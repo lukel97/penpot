@@ -82,18 +82,31 @@
       ;; Otherwise the root frame is the common
       :else zero)))
 
-(defn get-snap-points [page-id frame-id remove-snap? zoom point coord]
-  (let [value (get point coord)
-        vbox @refs/vbox
-        ranges [[(- value (/ 0.5 zoom)) (+ value (/ 0.5 zoom))]]]
-    (->> (mw/ask! {:cmd :index/query-snap
-                   :page-id page-id
-                   :frame-id frame-id
-                   :axis coord
-                   :bounds vbox
-                   :ranges ranges})
-         (rx/take 1)
-         (rx/map (remove-from-snap-points remove-snap?)))))
+(defn get-snap-points
+  "The snaps of each of `points` on `coord`, as `[point snaps]` pairs:
+  each point takes the snaps within half a screen pixel of it. One query
+  to the worker answers all the points."
+  [page-id frame-id remove-snap? zoom points coord]
+  (if (empty? points)
+    (rx/of [])
+    (let [delta  (/ 0.5 zoom)
+          ranges (mapv (fn [point]
+                         (let [value (get point coord)]
+                           [(- value delta) (+ value delta)]))
+                       points)]
+      (->> (mw/ask! {:cmd :index/query-snap
+                     :page-id page-id
+                     :frame-id frame-id
+                     :axis coord
+                     :bounds @refs/vbox
+                     :ranges ranges})
+           (rx/take 1)
+           (rx/map (remove-from-snap-points remove-snap?))
+           (rx/map (fn [snaps]
+                     (mapv (fn [point [from to]]
+                             [point (filterv #(<= from (first %) to) snaps)])
+                           points
+                           ranges)))))))
 
 (defn- snap-accuracy-ranges
   [points coord zoom]
