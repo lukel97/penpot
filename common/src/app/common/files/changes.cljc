@@ -794,11 +794,17 @@
 
                              ;; The worker replays this on trimmed shapes: see `app.worker.trim`.
                              (= :bool (:type group))
-                             (path/update-bool-shape group objects)
+                             (if (cfbs/board-space-data? data)
+                               (cfbs/update-bool-shape objects group)
+                               (path/update-bool-shape group objects))
 
                              (:masked-group group)
                              (->> (map lookup children)
                                   (set-mask-selrect group))
+
+                             (cfbs/board-space-data? data)
+                             (->> (map lookup children)
+                                  (cfbs/update-group-selrect objects group))
 
                              :else
                              (->> (map lookup children)

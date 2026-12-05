@@ -16,9 +16,12 @@
   `:mov-objects`, knows which space it works in."
   (:require
    [app.common.data.macros :as dm]
+   [app.common.files.helpers :as cfh]
    [app.common.geom.board-space :as gbs]
    [app.common.geom.shapes :as gsh]
    [app.common.math :as mth]
+   [app.common.types.path :as path]
+   [app.common.types.path.impl :as path.impl]
    [app.common.uuid :as uuid]))
 
 #?(:clj (set! *warn-on-reflection* true))
@@ -267,12 +270,14 @@
   [:x :y :width :height :selrect :points :transform :transform-inverse
    :rotation :flip-x :flip-y :content :position-data :svg-viewbox])
 
-(defn- same-geometry?
+(defn same-geometry?
+  "True when `a` and `b` hold the very same geometry values."
   [a b]
   (every? (fn [k] (identical? (get a k) (get b k))) geometry-keys))
 
-(defn- with-stored-geometry
-  "`shape` with the geometry of `stored`, its page-space version."
+(defn with-stored-geometry
+  "`shape` with the geometry of `stored`, the same shape in another
+  space."
   [shape stored]
   (reduce (fn [shape k]
             (if (contains? stored k)
@@ -280,6 +285,165 @@
               (dissoc shape k)))
           shape
           geometry-keys))
+
+(defn- get-rect-center
+  "The centre of `rect`, as `[x y]`."
+  [rect]
+  [(+ (:x rect) (/ (:width rect) 2))
+   (+ (:y rect) (/ (:height rect) 2))])
+
+(defn update-group-selrect
+  "`gsh/update-group-selrect` for `group`, stored in board-space
+  `objects`: the group takes the box of its `children`, in its own
+  space. Its `:svg-viewbox`, which board space stores as page space
+  does (see `app.common.geom.board-space`), moves by the offsets of the
+  group's box on the page, as in page space: in a turned or flipped
+  board they are not the offsets in the board when the centre of the
+  box moves."
+  [objects group children]
+  (let [resized (gsh/update-group-selrect group children)
+        before  (:selrect group)
+        after   (:selrect resized)
+        world   (when (and (some? (:svg-viewbox group)) (some? before) (some? after))
+                  (gbs/get-shape-world-matrix objects group))]
+    (if (gbs/translation-only? world)
+      resized
+      (let [[bx by] (get-rect-center before)
+            [ax ay] (get-rect-center after)
+            dx      (- ax bx)
+            dy      (- ay by)
+            ;; The page offset of the centre, the linear part of `world`
+            ;; applied to its offset in the board, less that offset
+            px      (- (+ (* (dm/get-prop world :a) dx) (* (dm/get-prop world :c) dy)) dx)
+            py      (- (+ (* (dm/get-prop world :b) dx) (* (dm/get-prop world :d) dy)) dy)]
+        (update resized :svg-viewbox
+                (fn [viewbox]
+                  (-> viewbox
+                      (update :x + px)
+                      (update :y + py))))))))
+
+(def ^:private content-tolerance
+  "Path coordinates of a bool built again on the page that part from
+  the ones it stores by less than this, on the page, are the same: the
+  way to the page and back rounds them to float32 twice, at the size
+  of the page values. Half a thousandth, so the page view of the stored
+  path stays within a thousandth of the path page space builds."
+  5e-4)
+
+(def ^:private content-relative-tolerance
+  "The same, for large coordinates: about two float32 ulps of the
+  value."
+  2.5e-7)
+
+(defn- close-coord?
+  [a b]
+  (<= (mth/abs (- a b))
+      (max content-tolerance
+           (* content-relative-tolerance (max (mth/abs a) (mth/abs b))))))
+
+(defn- close-point?
+  "True when the points (`x`, `y`) and (`x'`, `y'`), stored in the
+  space whose world matrix is `world`, are close on the page."
+  [world x y x' y']
+  (let [a (dm/get-prop world :a)
+        b (dm/get-prop world :b)
+        c (dm/get-prop world :c)
+        d (dm/get-prop world :d)
+        e (dm/get-prop world :e)
+        f (dm/get-prop world :f)]
+    (and (close-coord? (+ (* a x) (* c y) e) (+ (* a x') (* c y') e))
+         (close-coord? (+ (* b x) (* d y) f) (+ (* b x') (* d y') f)))))
+
+(defn- close-points?
+  "True when the points `a` and `b` of a shape, stored in the space
+  whose world matrix is `world`, are close on the page, in the same
+  order."
+  [world a b]
+  (and (vector? a)
+       (vector? b)
+       (== (count a) (count b))
+       (every? true? (map (fn [p q]
+                            (close-point? world
+                                          (dm/get-prop p :x) (dm/get-prop p :y)
+                                          (dm/get-prop q :x) (dm/get-prop q :y)))
+                          a b))))
+
+(defn- segment-values
+  [type c1x c1y c2x c2y x y]
+  [type c1x c1y c2x c2y x y])
+
+(defn- close-segment?
+  "True when the segments `a` and `b`, each `[type c1x c1y c2x c2y x
+  y]` of a path stored in the space whose world matrix is `world`, have
+  one type and points close on the page in the slots it reads: the end
+  of a move or a line, the handles too for a curve, none for a close
+  path, where render-wasm leaves numbers (see `cfpv/same-segments?`)."
+  [world a b]
+  (and (= (nth a 0) (nth b 0))
+       (case (nth a 0)
+         (:move-to :line-to)
+         (close-point? world (nth a 5) (nth a 6) (nth b 5) (nth b 6))
+
+         :curve-to
+         (and (close-point? world (nth a 1) (nth a 2) (nth b 1) (nth b 2))
+              (close-point? world (nth a 3) (nth a 4) (nth b 3) (nth b 4))
+              (close-point? world (nth a 5) (nth a 6) (nth b 5) (nth b 6)))
+
+         :close-path
+         true)))
+
+(defn- close-content?
+  "True when path contents `a` and `b`, stored in the space whose world
+  matrix is `world`, hold the same segments, with the points each type
+  reads within `content-tolerance` on the page (see `close-segment?`)."
+  [world a b]
+  (and (path.impl/path-data? a)
+       (path.impl/path-data? b)
+       (let [size (count a)]
+         (and (== size (count b))
+              (loop [index 0]
+                (or (>= index size)
+                    (and (close-segment? world
+                                         (path.impl/-lookup a index segment-values)
+                                         (path.impl/-lookup b index segment-values))
+                         (recur (inc index)))))))))
+
+(defn update-bool-shape
+  "`path/update-bool-shape` for `bool`, stored in board-space `objects`:
+  the bool takes the path its contents give it, in its own space. In a
+  space that turns or flips, it is built on the page and brought back,
+  as page space builds it there. The path algorithms do not give the
+  same result in every space: a union of parts that a flip turned over
+  runs the other way, and the edges that two parts share, or that meet
+  at a corner, split in one space and not in another. The flips of the
+  bool, which the page view toggles on x, set the order of its points.
+  The bool keeps the path it stores when the new one parts from it, in
+  the slots each segment type reads, by the rounding of the way there
+  and back alone, and stays as stored when its points do too, so a turn
+  of its board does not write it. That rounding grows with the page
+  values, so both checks measure on the page."
+  [objects bool]
+  (let [world (gbs/get-shape-world-matrix objects bool)]
+    (if (gbs/translation-only? world)
+      (path/update-bool-shape bool objects)
+      (let [cache  (volatile! {})
+            page   (reduce (fn [result id]
+                             (assoc result id (gbs/shape->page objects (get objects id) cache)))
+                           objects
+                           (cfh/get-children-ids objects (dm/get-prop bool :id)))
+            built  (-> (gbs/transform-geometry bool world)
+                       (path/update-bool-shape page)
+                       (gbs/transform-geometry (gbs/inverse world)))
+            stored (:content bool)]
+        (cond
+          (not (close-content? world (:content built) stored))
+          built
+
+          (close-points? world (:points built) (:points bool))
+          bool
+
+          :else
+          (assoc built :content stored))))))
 
 (defn- board-moved?
   "True when board `after` has a different space than `before`, so its
@@ -351,6 +515,26 @@
                    (dissoc result id)))
                result
                before)))
+
+(defn frame-member-ids
+  "Ids stored in the space of board `frame-id`: its descendants, down to
+  and including nested boards."
+  [objects frame-id]
+  (letfn [(walk [result id]
+            (reduce (fn [result child-id]
+                      (let [child (get objects child-id)]
+                        (cond
+                          (nil? child)
+                          result
+
+                          (gbs/board? child)
+                          (conj! result child-id)
+
+                          :else
+                          (walk (conj! result child-id) child-id))))
+                    result
+                    (dm/get-prop (get objects id) :shapes)))]
+    (persistent! (walk (transient []) frame-id))))
 
 (defn get-rebase-matrix
   "Matrix that moves a shape stored in the space of board `from-id` to

@@ -22,6 +22,7 @@
    [common-tests.data-test]
    [common-tests.exceptions-test]
    [common-tests.files-board-space-test]
+   [common-tests.files-builder-board-space-test]
    [common-tests.files-builder-test]
    [common-tests.files-changes-test]
    [common-tests.files-migrations-0025-test]
@@ -157,6 +158,7 @@
    'common-tests.data-test
    'common-tests.exceptions-test
    'common-tests.files-board-space-test
+   'common-tests.files-builder-board-space-test
    'common-tests.files-page-view-test
    'common-tests.files-builder-test
    #?(:cljs 'common-tests.fonts-test)

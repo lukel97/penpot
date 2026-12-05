@@ -11,6 +11,7 @@
    [app.common.data.macros :as dm]
    [app.common.files.changes-builder :as pcb]
    [app.common.files.helpers :as cfh]
+   [app.common.files.page-view :as cfpv]
    [app.common.files.variant :as cfv]
    [app.common.geom.matrix :as gmt]
    [app.common.geom.modifiers :as gm]
@@ -980,15 +981,123 @@
         (gsh/move shape' (gpt/subtract (grc/rect->point (:selrect shape))
                                        (grc/rect->point (:selrect shape'))))))))
 
+;; --- Writing to containers in board space
+;;
+;; In a board-space file the sync reads shapes through page views, so the
+;; shapes and values it writes are in page space. A builder over the
+;; objects of their container writes them in the space of their boards
+;; as the changes made so far left those boards. The builder `changes`
+;; holds the objects of one container; the objects of any other, such as
+;; the main of an inverse sync, are kept in its metadata.
+
+(defn- board-space-container?
+  "True when the objects of `container` are a page view of board-space
+  objects."
+  [container]
+  (cfpv/page-objects? (get container :objects)))
+
+(defn- held-container?
+  "True when the builder `changes` holds the objects of `container` and
+  works in page space over them."
+  [changes container]
+  (and (pcb/page-view? changes)
+       (pcb/on-container? changes container)))
+
+(defn- container-change?
+  "True when `change` is made to `container`."
+  [container change]
+  (if (cfh/page? container)
+    (and (= (get change :page-id) (get container :id))
+         (nil? (get change :component-id)))
+    (= (get change :component-id) (get container :id))))
+
+(defn- track-container
+  "`changes` with a builder over the objects of `container`, which
+  `changes` does not hold, in its metadata, brought up to date with the
+  changes `changes` made to them so far."
+  [changes container]
+  (let [id      (get container :id)
+        tracked (get-in (meta changes) [::containers id])
+        builder (or (get tracked :builder)
+                    (-> (pcb/empty-changes)
+                        (pcb/with-container container)
+                        (pcb/with-objects (get container :objects))))
+        redo    (vec (get changes :redo-changes))
+        seen    (min (get tracked :seen 0) (count redo))
+        pending (into [] (filter (partial container-change? container)) (subvec redo seen))
+        builder (cond-> builder
+                  (seq pending)
+                  (-> (update :redo-changes d/concat-vec pending)
+                      (pcb/apply-changes-local)))]
+    (vary-meta changes assoc-in [::containers id]
+               {:builder builder :seen (count redo)})))
+
+(defn- with-container-objects
+  "`changes` ready for `container-objects` to read `container`."
+  [changes container]
+  (cond
+    (not (board-space-container? container)) changes
+    (held-container? changes container)      (pcb/apply-changes-local changes)
+    :else                                    (track-container changes container)))
+
+(defn- container-objects
+  "The objects of `container` as the changes in `changes` left them,
+  once `with-container-objects` readied it."
+  [changes container]
+  (cond
+    (not (board-space-container? container))
+    (get container :objects)
+
+    (held-container? changes container)
+    (pcb/get-objects changes)
+
+    :else
+    (pcb/get-objects (get-in (meta changes) [::containers (get container :id) :builder]))))
+
+(defn- update-container-shapes
+  "`pcb/update-shapes` of the shapes `ids` of `container`, which the
+  builder `changes` may not hold. In board space `update-fn` sees the
+  shapes as the changes so far left them."
+  [changes container ids update-fn options]
+  (cond
+    (not (board-space-container? container))
+    (pcb/concat-changes
+     changes
+     (-> (pcb/empty-changes)
+         (pcb/with-container container)
+         (pcb/with-objects (get container :objects))
+         (pcb/update-shapes ids update-fn options)))
+
+    (held-container? changes container)
+    (-> (pcb/apply-changes-local changes)
+        (pcb/update-shapes ids update-fn options))
+
+    :else
+    (let [id      (get container :id)
+          changes (track-container changes container)
+          builder (get-in (meta changes) [::containers id :builder])
+          start   (count (get builder :redo-changes))
+          builder (-> (assoc builder :undo-changes '())
+                      (pcb/update-shapes ids update-fn options))
+          changes (-> changes
+                      (update :redo-changes d/concat-vec (subvec (get builder :redo-changes) start))
+                      ;; Undone before the earlier changes, in their order
+                      (update :undo-changes #(into % (reverse (get builder :undo-changes)))))]
+      (vary-meta changes assoc-in [::containers id]
+                 {:builder builder :seen (count (get changes :redo-changes))}))))
+
 (defn- update-geometry-untouched
   "Applies `update-fn` to the shapes without marking them touched."
   [changes ids update-fn container]
-  (pcb/concat-changes
-   changes
-   (-> (pcb/empty-changes)
-       (pcb/with-container container)
-       (pcb/with-objects (:objects container))
-       (pcb/update-shapes ids update-fn {:ignore-touched true}))))
+  (update-container-shapes changes container ids update-fn {:ignore-touched true}))
+
+(defn- stored-new-shapes
+  "`shapes`, cloned in page space to be added to `container`, as they
+  are stored, once `with-container-objects` readied `changes`."
+  [changes container shapes]
+  (if (board-space-container? container)
+    (cfpv/to-stored-shapes (container-objects changes container) shapes)
+    shapes))
 
 (defn generate-follow-parent
   "Makes `child` and its children follow the change of the parent of `child`
@@ -1484,7 +1593,8 @@
                        (:name component-shape)
                        " "
                        (pretty-uuid (:id component-shape))))
-  (let [component-parent-shape (ctn/get-shape component-page (:parent-id component-shape))
+  (let [changes                (with-container-objects changes container)
+        component-parent-shape (ctn/get-shape component-page (:parent-id component-shape))
         parent-shape           (d/seek #(ctk/is-main-of? component-parent-shape %)
                                        (cfh/get-children-with-self (:objects container)
                                                                    (:id root-instance)))
@@ -1542,7 +1652,7 @@
                                    :id (:id shape')
                                    :ignore-touched true})))
 
-        changes' (reduce add-obj-change changes new-shapes)
+        changes' (reduce add-obj-change changes (stored-new-shapes changes container new-shapes))
         changes' (update changes' :redo-changes conj (make-change
                                                       container
                                                       {:type :reg-objects
@@ -1567,7 +1677,8 @@
                        (:name shape)
                        " "
                        (pretty-uuid (:id shape))))
-  (let [parent-shape           (ctn/get-shape page (:parent-id shape))
+  (let [changes                (with-container-objects changes component-container)
+        parent-shape           (ctn/get-shape page (:parent-id shape))
         component-parent-shape (d/seek #(ctk/is-main-of? % parent-shape)
                                        (cfh/get-children-with-self (:objects component-container)
                                                                    (:id root-main)))
@@ -1655,7 +1766,7 @@
                                   :page-id (:id page)
                                   :ignore-touched true}))
 
-        changes' (reduce add-obj-change changes new-shapes)
+        changes' (reduce add-obj-change changes (stored-new-shapes changes component-container new-shapes))
         changes' (update changes' :redo-changes conj {:type :reg-objects
                                                       :component-id (:id component)
                                                       :shapes all-parents})
@@ -1680,7 +1791,12 @@
                        (:name shape)
                        " "
                        (pretty-uuid (:id shape))))
-  (let [objects    (get container :objects)
+  (let [changes    (with-container-objects changes container)
+        objects    (get container :objects)
+        ;; Undo adds the shapes back as they are stored
+        stored     (if (board-space-container? container)
+                     (cfpv/stored-objects (container-objects changes container))
+                     objects)
         parents    (cfh/get-parent-ids objects (:id shape))
         parent     (first parents)
         children   (cfh/get-children-ids objects (:id shape))
@@ -1696,7 +1812,7 @@
                                     :ignore-touched true})))
 
         add-undo-change (fn [changes id]
-                          (let [shape' (get objects id)]
+                          (let [shape' (get stored id)]
                             (update changes :undo-changes conj
                                     (make-change
                                      container
@@ -1906,33 +2022,58 @@
       (seq applied-tokens)
       (update-tokens container dest-shape origin-shape applied-tokens))))
 
+(defn- set-attrs
+  "`shape` with the values of the `:set` `operations`."
+  [shape operations]
+  (reduce (fn [shape {:keys [attr val]}]
+            (if (nil? val)
+              (dissoc shape attr)
+              (assoc shape attr val)))
+          shape
+          operations))
+
 (defn- add-update-attr-changes
   [changes dest-shape container roperations uoperations]
   (let [all-parents (cfh/get-parent-ids (:objects container)
-                                        (:id dest-shape))]
+                                        (:id dest-shape))
+        reg-change  (make-change container {:type :reg-objects
+                                            :shapes all-parents})
+
+        ;; In board space the geometry values are in page space: the
+        ;; builder writes them in the space of the boards, and keeps in
+        ;; place the contents of a board they move, as the shapes they
+        ;; hold are synced on their own
+        geometry?   (if (board-space-container? container)
+                      (let [shape (set-attrs dest-shape (filter #(= :set (:type %)) roperations))]
+                        #(and (= :set (:type %))
+                              (pcb/geometry-attr? shape (:attr %))))
+                      (constantly false))
+        geometry    (filterv geometry? roperations)
+        roperations (into [] (remove geometry?) roperations)
+        uoperations (into [] (remove geometry?) uoperations)]
     (-> changes
-        (update :redo-changes conj (make-change
-                                    container
-                                    {:type :mod-obj
-                                     :id (:id dest-shape)
-                                     :operations roperations}))
-        (update :redo-changes conj (make-change
-                                    container
-                                    {:type :reg-objects
-                                     :shapes all-parents}))
+        (cond-> (seq roperations)
+          (update :redo-changes conj (make-change
+                                      container
+                                      {:type :mod-obj
+                                       :id (:id dest-shape)
+                                       :operations roperations})))
         ;; Conj reg before mod, so undo restores the shape and then its
         ;; parents. Do not append with concat: it nests one lazy seq per
         ;; shape and overflows the stack on big syncs.
-        (update :undo-changes conj
-                (make-change
-                 container
-                 {:type :reg-objects
-                  :shapes all-parents})
-                (make-change
-                 container
-                 {:type :mod-obj
-                  :id (:id dest-shape)
-                  :operations (vec uoperations)}))
+        (update :undo-changes conj reg-change)
+        (cond-> (seq uoperations)
+          (update :undo-changes conj (make-change
+                                      container
+                                      {:type :mod-obj
+                                       :id (:id dest-shape)
+                                       :operations uoperations})))
+        (cond-> (seq geometry)
+          (update-container-shapes container [(:id dest-shape)]
+                                   #(set-attrs % geometry)
+                                   {:attrs          (mapv :attr geometry)
+                                    :ignore-touched true}))
+        (update :redo-changes conj reg-change)
         (pcb/apply-changes-local))))
 
 

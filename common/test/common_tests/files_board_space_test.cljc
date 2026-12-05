@@ -13,9 +13,14 @@
    [app.common.geom.board-space :as gbs]
    [app.common.geom.matrix :as gmt]
    [app.common.geom.point :as gpt]
+   [app.common.geom.rect :as grc]
    [app.common.geom.shapes :as gsh]
    [app.common.math :as mth]
+   [app.common.test-helpers.shapes :as ths]
    [app.common.types.file :as ctf]
+   [app.common.types.modifiers :as ctm]
+   [app.common.types.path :as path]
+   [app.common.types.path.impl :as path.impl]
    [app.common.types.shape :as cts]
    [app.common.uuid :as uuid]
    [clojure.test :as t]))
@@ -48,10 +53,12 @@
                           (:points a) (:points b)))))
 
 (defn- points-close?
-  [a b]
-  (every? true? (map (fn [p q] (and (mth/close? (:x p) (:x q) 1e-6)
-                                    (mth/close? (:y p) (:y q) 1e-6)))
-                     (:points a) (:points b))))
+  ([a b]
+   (points-close? a b 1e-6))
+  ([a b tolerance]
+   (every? true? (map (fn [p q] (and (mth/close? (:x p) (:x q) tolerance)
+                                     (mth/close? (:y p) (:y q) tolerance)))
+                      (:points a) (:points b)))))
 
 (def ^:private ids
   {:board (uuid/next) :nested (uuid/next) :in-board (uuid/next) :in-nested (uuid/next)
@@ -164,6 +171,36 @@
     (t/is (= (:other ids) (:frame-id rect)))
     (t/is (shape-close? (get page-objects (:in-nested ids)) page-rect))))
 
+(defn- skew-board
+  "`page-objects` with the board and its contents resized by 1.4, 0.7
+  along the page axes, from the top-left corner of the board's box: the
+  turned board skews, and so does the board in it."
+  [page-objects]
+  (let [rect      (gsh/shapes->rect [(get page-objects (:board ids))])
+        modifiers (ctm/resize-modifiers (gpt/point 1.4 0.7) (gpt/point (:x rect) (:y rect)))]
+    (reduce (fn [objects id]
+              (update objects id gsh/transform-shape modifiers))
+            page-objects
+            (map ids [:board :nested :in-board :in-nested]))))
+
+(t/deftest moving-a-shape-between-skewed-boards-keeps-its-page-labels
+  ;; The turn of the product of two matrices that skew is not the sum
+  ;; of their turns
+  (let [page-objects (skew-board (page-space-objects))
+        data         (cfbs/data->board-space (make-data page-objects))
+        change       {:type :mov-objects :page-id page-id
+                      :parent-id (:nested ids) :shapes [(:in-board ids)]}
+        moved        (ch/process-changes data [change])
+        objects      (get-in moved [:pages-index page-id :objects])
+        before       (get page-objects (:in-board ids))
+        after        (cfbs/shape->page-space objects (get objects (:in-board ids)))]
+    (t/is (= (:nested ids) (:frame-id after)))
+    (t/is (shape-close? before after))
+    (t/is (mth/close? (:rotation before) (:rotation after) 1e-6)
+          (pr-str (:rotation before) (:rotation after)))
+    (t/is (= (true? (:flip-x before)) (true? (:flip-x after))))
+    (t/is (= (true? (:flip-y before)) (true? (:flip-y after))))))
+
 (t/deftest a-regenerated-group-in-a-flipped-board-has-no-page-flips
   ;; Page space clears the flips of a group it regenerates from its
   ;; contents, and so does board space: a plain group has the same flips
@@ -197,6 +234,189 @@
     (t/is (not (:flip-x from-board)))
     (t/is (not (:flip-y from-board)))
     (t/is (mth/close? (d/nilv (:rotation in-page) 0) (d/nilv (:rotation from-board) 0) 1e-6))))
+
+(t/deftest a-regenerated-svg-group-in-a-turned-and-flipped-board-moves-its-viewbox-as-on-the-page
+  ;; Board space stores `:svg-viewbox` as page space does, so a group
+  ;; that takes its path's box moves its viewbox by the offsets of that
+  ;; box on the page: in a turned and flipped board they are not the
+  ;; offsets in the board
+  (let [board-id   (uuid/next)
+        group-id   (uuid/next)
+        path-id    (uuid/next)
+        tf         (gmt/multiply (gmt/rotate-matrix 30) (gmt/matrix -1 0 0 1 0 0))
+        board      (assoc (cts/setup-shape {:id board-id :type :frame :name "Board"
+                                            :frame-id uuid/zero :parent-id uuid/zero
+                                            :x 100 :y 100 :width 200 :height 100
+                                            :flip-x true :rotation 330
+                                            :transform tf :transform-inverse (gmt/inverse tf)})
+                          :shapes [group-id])
+        group      (assoc (cts/setup-shape {:id group-id :type :group :name "Icon"
+                                            :frame-id board-id :parent-id board-id
+                                            :x 10 :y 20 :width 24 :height 24})
+                          :shapes [path-id]
+                          :svg-viewbox (grc/make-rect 0 0 24 24))
+        path       (assoc (make-rect path-id board-id 12 22 14 12) :parent-id group-id)
+        local      {uuid/zero {:id uuid/zero :type :frame :frame-id uuid/zero :parent-id uuid/zero
+                               :shapes [board-id]}
+                    board-id  board
+                    group-id  group
+                    path-id   path}
+        page-data  (make-data (cfbs/objects->page-space local))
+        data       (cfbs/data->board-space page-data)
+        change     {:type :reg-objects :page-id page-id :shapes [path-id]}
+        in-page    (get-in (ch/process-changes page-data [change]) [:pages-index page-id :objects group-id])
+        objects    (get-in (ch/process-changes data [change]) [:pages-index page-id :objects])
+        from-board (cfbs/shape->page-space objects (get objects group-id))]
+    (t/is (mth/close? 14 (-> from-board :svg-viewbox :width)))
+    (t/is (not (mth/close? 2 (-> in-page :svg-viewbox :x))) (pr-str (:svg-viewbox in-page)))
+    (t/is (grc/close-rect? (:svg-viewbox in-page) (:svg-viewbox from-board))
+          (pr-str (:svg-viewbox in-page) (:svg-viewbox from-board)))
+    (t/is (shape-close? in-page from-board))))
+
+(defn- content-close?
+  "True when path contents `a` and `b` hold the same segments, with
+  coordinates within 1e-3."
+  [a b]
+  (let [a (vec a)
+        b (vec b)]
+    (and (= (count a) (count b))
+         (every? true? (map (fn [sa sb]
+                              (and (= (:command sa) (:command sb))
+                                   (= (set (keys (:params sa))) (set (keys (:params sb))))
+                                   (every? (fn [[k v]] (mth/close? v (get-in sb [:params k]) 1e-3))
+                                           (:params sa))))
+                            a b)))))
+
+(defn- bool-in-board-data
+  "Page-space file data with a board turned `angle` degrees, flipped on
+  x with `:flipped`, at `:at` (`[x y]`, 100 by 100 when missing), that
+  holds a bool, the union of two rects, built on the page. Returns
+  `[data bool-id part-id]`."
+  [angle & {:keys [flipped at]}]
+  (let [[bx by]  (or at [100 100])
+        board-id (uuid/next)
+        bool-id  (uuid/next)
+        part-id  (uuid/next)
+        other-id (uuid/next)
+        tf       (cond-> (gmt/rotate-matrix angle)
+                   flipped (gmt/multiply (gmt/matrix -1 0 0 1 0 0)))
+        board    (assoc (cts/setup-shape {:id board-id :type :frame :name "Board"
+                                          :frame-id uuid/zero :parent-id uuid/zero
+                                          :x bx :y by :width 200 :height 100
+                                          :rotation angle :flip-x (boolean flipped)
+                                          :transform tf :transform-inverse (gmt/inverse tf)})
+                        :shapes [bool-id])
+        bool     (assoc (cts/setup-shape {:id bool-id :type :bool :bool-type :union :name "Bool"
+                                          :frame-id board-id :parent-id board-id
+                                          :x 10 :y 10 :width 30 :height 25})
+                        :shapes [part-id other-id])
+        part     (assoc (make-rect part-id board-id 10 10 20 20) :parent-id bool-id)
+        other    (assoc (make-rect other-id board-id 20 15 20 20) :parent-id bool-id)
+        local    {uuid/zero {:id uuid/zero :type :frame :frame-id uuid/zero :parent-id uuid/zero
+                             :shapes [board-id]}
+                  board-id  board
+                  bool-id   bool
+                  part-id   part
+                  other-id  other}
+        objects  (cfbs/objects->page-space local)
+        objects  (assoc objects bool-id (path/update-bool-shape (get objects bool-id) objects))]
+    [(make-data objects) bool-id part-id]))
+
+(t/deftest a-regenerated-bool-in-a-flipped-board-runs-as-on-the-page
+  ;; Page space builds the bool from its parts on the page, where the
+  ;; flip turned them over: the path of a union built in the board runs
+  ;; the other way, and the points of the bool come in another order
+  (let [[page-data bool-id part-id] (bool-in-board-data 30 :flipped true)
+        data       (cfbs/data->board-space page-data)
+        change     {:type :reg-objects :page-id page-id :shapes [part-id]}
+        in-page    (get-in (ch/process-changes page-data [change]) [:pages-index page-id :objects bool-id])
+        objects    (get-in (ch/process-changes data [change]) [:pages-index page-id :objects])
+        from-board (cfbs/shape->page-space objects (get objects bool-id))]
+    (t/is (content-close? (:content in-page) (:content from-board))
+          (pr-str (:content in-page) (:content from-board)))
+    ;; The bool stays as stored when its points part from the ones built
+    ;; on the page by the rounding of the conversion alone: their order
+    ;; tells
+    (t/is (points-close? in-page from-board 1e-3) (pr-str (:points in-page) (:points from-board)))))
+
+(t/deftest a-regenerated-bool-in-a-turned-board-keeps-its-path-when-its-parts-stay
+  ;; Board space builds the bool on the page and brings it back, which
+  ;; rounds its path to float32 twice: it keeps the path it stores when
+  ;; the new one parts from it by that alone
+  (let [[page-data bool-id part-id] (bool-in-board-data 30)
+        data    (cfbs/data->board-space page-data)
+        objects (get-in data [:pages-index page-id :objects])
+        change  {:type :reg-objects :page-id page-id :shapes [part-id]}
+        after   (get-in (ch/process-changes data [change]) [:pages-index page-id :objects bool-id])]
+    (t/is (= (:content (get objects bool-id)) (:content after)))))
+
+(defn- turn-board
+  "Board-space `data` with the board of the shape `id` turned `angle`
+  degrees around its centre."
+  [data id angle]
+  (let [board-id (get-in data [:pages-index page-id :objects id :frame-id])]
+    (update-in data [:pages-index page-id :objects board-id]
+               (fn [board]
+                 (gsh/transform-shape board (ctm/rotation-modifiers board (gsh/shape->center board) angle))))))
+
+(t/deftest a-regenerated-bool-far-from-the-origin-stays-as-stored-when-its-board-turns
+  ;; The way to the page and back rounds the path and the box at the
+  ;; size of their page values: far from the origin, that parts them
+  ;; from the stored ones by more than a tolerance in the board allows
+  (let [[page-data bool-id part-id] (bool-in-board-data 41 :at [25000 10000])
+        data    (turn-board (cfbs/data->board-space page-data) bool-id 60)
+        objects (get-in data [:pages-index page-id :objects])
+        change  {:type :reg-objects :page-id page-id :shapes [part-id]}
+        after   (get-in (ch/process-changes data [change]) [:pages-index page-id :objects bool-id])]
+    (t/is (= (get objects bool-id) after))))
+
+(defn- closed-bool-content
+  "The path `path/calc-bool-content` gives `shape` in `objects`, with a
+  close path that ends each subpath and holds the numbers `slots` in
+  its slots, which no segment type reads: render-wasm closes the
+  subpaths of the bools it makes and leaves numbers there."
+  [slots shape objects]
+  (let [content (path/calc-bool-content shape objects)
+        close   (into [4] slots)
+        raw     (mapv (fn [index]
+                        (path.impl/-lookup content index
+                                           (fn [type c1x c1y c2x c2y x y]
+                                             [(case type :move-to 1 :line-to 2 :curve-to 3) c1x c1y c2x c2y x y])))
+                      (range (count content)))]
+    (ths/sample-raw-path-content
+     (cond-> (reduce (fn [result segment]
+                       (if (and (= 1 (nth segment 0)) (seq result))
+                         (conj result close segment)
+                         (conj result segment)))
+                     []
+                     raw)
+       (seq raw) (conj close)))))
+
+(t/deftest a-regenerated-bool-with-numbers-in-its-close-paths-stays-as-stored-when-its-board-turns
+  ;; render-wasm leaves other numbers in the close paths each time it
+  ;; makes a bool: the comparison reads the slots each segment type
+  ;; reads alone
+  (let [calls (atom 0)]
+    (with-redefs [path/wasm:calc-bool-content
+                  (fn [shape objects]
+                    (let [n (swap! calls inc)]
+                      (closed-bool-content [(- n 31.5) 412 7 0.25 (+ n 60) 50] shape objects)))]
+      (let [[page-data bool-id part-id] (bool-in-board-data 30)
+            data    (turn-board (cfbs/data->board-space page-data) bool-id 60)
+            objects (get-in data [:pages-index page-id :objects])
+            change  {:type :reg-objects :page-id page-id :shapes [part-id]}
+            after   (get-in (ch/process-changes data [change]) [:pages-index page-id :objects bool-id])]
+        (t/is (= 2 @calls))
+        (t/is (= (get objects bool-id) after))))))
+
+(t/deftest a-regenerated-bool-far-from-the-origin-takes-the-path-of-a-moved-part
+  (let [[page-data bool-id part-id] (bool-in-board-data 30 :at [25000 10000])
+        data    (update-in (cfbs/data->board-space page-data) [:pages-index page-id :objects part-id]
+                           #(gsh/transform-shape % (ctm/move-modifiers (gpt/point 0.05 0))))
+        objects (get-in data [:pages-index page-id :objects])
+        change  {:type :reg-objects :page-id page-id :shapes [part-id]}
+        after   (get-in (ch/process-changes data [change]) [:pages-index page-id :objects bool-id])]
+    (t/is (not= (:content (get objects bool-id)) (:content after)))))
 
 (t/deftest moving-a-shape-in-page-space-data-keeps-its-values
   (let [data    (make-data (page-space-objects))
@@ -323,3 +543,10 @@
     (t/is (= #{(:nested ids) rect-id} (set (keys local))))
     (t/is (points-close? (get page-objects rect-id)
                          (cfbs/shape->page-space objects' (get objects' rect-id))))))
+
+(t/deftest frame-member-ids-stop-at-nested-boards
+  (let [objects (page-space-objects)]
+    (t/is (= #{(:in-board ids) (:nested ids)}
+             (set (cfbs/frame-member-ids objects (:board ids)))))
+    (t/is (= [(:in-nested ids)] (cfbs/frame-member-ids objects (:nested ids))))
+    (t/is (= [] (cfbs/frame-member-ids objects (:other ids))))))
