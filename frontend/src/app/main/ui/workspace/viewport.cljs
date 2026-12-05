@@ -640,7 +640,6 @@
            :page-id page-id
            :selected selected
            :objects objects-modified
-           :base-objects base-objects
            :focus focus}])
 
        (when show-snap-distance?
