@@ -11,7 +11,6 @@
    [app.common.data.macros :as dm]
    [app.common.files.helpers :as cph]
    [app.common.files.tokens :as cfo]
-   [app.common.types.shape-tree :as ctt]
    [app.common.types.shape.layout :as ctl]
    [app.common.types.tokens-lib :as ctob]
    [app.common.types.tokens-status :as ctos]
@@ -328,6 +327,12 @@
 (def workspace-page-objects
   (l/derived dsh/lookup-page-objects st/state identical?))
 
+(def workspace-stored-page-objects
+  "The objects of the current page as stored. For reads that need no
+  geometry: a board-space file reads them without converting them to
+  page space."
+  (l/derived dsh/lookup-stored-page-objects st/state identical?))
+
 (def workspace-read-only?
   (l/derived :read-only? workspace-global))
 
@@ -359,15 +364,6 @@
        (into [] (keep #(get objects %)) parent-ids)))
    workspace-page-objects =))
 
-(defn shape-parents
-  [id]
-  (l/derived
-   (fn [objects]
-     (into []
-           (keep (d/getf objects))
-           (cph/get-parent-ids objects id)))
-   workspace-page-objects =))
-
 (defn children-objects
   [id]
   (l/derived
@@ -383,9 +379,6 @@
      (let [children-ids (cph/get-children-ids objects id)]
        (into [] (keep (d/getf objects)) children-ids)))
    workspace-page-objects =))
-
-(def workspace-frames
-  (l/derived ctt/get-frames workspace-page-objects =))
 
 (def workspace-editor
   (l/derived :workspace-editor st/state))

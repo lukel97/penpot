@@ -101,19 +101,45 @@
     [:> component-menu* {:shapes (:shapes panel) :is-swap-opened true}]))
 
 (defn- get-shapes-with-children
-  "Returns the shapes of `selected` together with all their descendants."
+  "Returns the shapes of `selected` together with all their descendants,
+  breadth first."
   [objects selected]
-  (loop [queue   (into #queue [] selected)
-         visited selected]
-    (if-let [id (peek queue)]
-      (let [shape    (get objects id)
-            children (:shapes shape)]
-        (if (seq children)
-          (let [new-children (remove visited children)]
-            (recur (into (pop queue) new-children)
-                   (into visited new-children)))
-          (recur (pop queue) visited)))
-      (sequence (keep (d/getf objects)) visited))))
+  (let [queue (into-array selected)
+        seen  (js/Set. queue)]
+    (loop [index  0
+           result (transient [])]
+      (if (< index (alength queue))
+        (let [shape (get objects (aget queue index))]
+          (run! (fn [child-id]
+                  (when-not (.has seen child-id)
+                    (.add seen child-id)
+                    (.push queue child-id)))
+                (:shapes shape))
+          (recur (inc index)
+                 (cond-> result (some? shape) (conj! shape))))
+        (persistent! result)))))
+
+(def ^:private geometry-keys
+  "The keys a move or a change of space rewrites."
+  [:x :y :width :height :selrect :points :transform :transform-inverse
+   :rotation :flip-x :flip-y :position-data :svg-viewbox])
+
+(defn- same-styles?
+  "True when the vectors of shapes `a` and `b` hold the same shapes and
+  these differ at most in their geometry."
+  [a b]
+  (and (some? a)
+       (== (count a) (count b))
+       (loop [index 0]
+         (if (< index (count a))
+           (let [shape-a (nth a index)
+                 shape-b (nth b index)]
+             (if (or (identical? shape-a shape-b)
+                     (= (apply dissoc shape-a geometry-keys)
+                        (apply dissoc shape-b geometry-keys)))
+               (recur (inc index))
+               false))
+           true))))
 
 (defn- editing-existing-path?
   "Whether the path `edition` is being edited. The shape can leave the
@@ -172,12 +198,25 @@
         deferred-selected
         (mf/use-deferred selected)
 
+        ;; The menus read styles from these shapes, never geometry: they
+        ;; are read as stored, and a change of geometry alone keeps the
+        ;; previous ones, so moving a board recomputes no menu.
+        stored-objects
+        (mf/deref refs/workspace-stored-page-objects)
+
         deferred-objects
-        (mf/use-deferred objects)
+        (mf/use-deferred stored-objects)
+
+        shapes-with-children*
+        (mf/use-ref nil)
 
         shapes-with-children
         (mf/with-memo [deferred-selected deferred-objects]
-          (get-shapes-with-children deferred-objects deferred-selected))
+          (let [previous (mf/ref-val shapes-with-children*)
+                shapes   (get-shapes-with-children deferred-objects deferred-selected)
+                shapes   (if (same-styles? previous shapes) previous shapes)]
+            (mf/set-ref-val! shapes-with-children* shapes)
+            shapes))
 
         total-selected
         (count selected)]

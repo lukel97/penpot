@@ -569,8 +569,10 @@
                       (->> local-commits-s (rx/debounce 1000))
                       (->> stream (rx/filter dps/force-persist?)))
 
+                     ;; Stored objects: the watcher reads the type, id
+                     ;; and content of texts, the same in both forms
                      objects-s
-                     (rx/from-atom refs/workspace-page-objects {:emit-current-value? true})
+                     (rx/from-atom refs/workspace-stored-page-objects {:emit-current-value? true})
 
                      current-page-id-s
                      (rx/from-atom refs/current-page-id {:emit-current-value? true})]

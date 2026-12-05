@@ -16,6 +16,7 @@
    [app.common.uuid :as uuid]
    [app.main.refs :as refs]
    [app.main.ui.workspace.viewport.rulers :as rulers]
+   [okulary.core :as l]
    [rumext.v2 :as mf]))
 
 (mf/defc square-grid* [{:keys [frame zoom grid]}]
@@ -113,39 +114,54 @@
                           :strokeOpacity color-opacity
                           :fill "none"}}]]))]))
 
+(defn- clips?
+  "True when `parent`, a parent of a frame, clips the frame's grids."
+  [parent]
+  (and (not (cfh/root? parent))
+       (cfh/frame-shape? parent)
+       (not (:show-content parent))))
+
 (defn frame-clip-area
   [{:keys [selrect]} parents]
   (reduce
    (fn [sr parent]
      (cond-> sr
-       (and (not (cfh/root? parent))
-            (cfh/frame-shape? parent)
-            (not (:show-content parent)))
+       (clips? parent)
        (grc/clip-rect (:selrect parent))))
    selrect
    parents))
 
+(defn- check-grid-props
+  [new-props old-props]
+  (and (identical? (unchecked-get new-props "frame")
+                   (unchecked-get old-props "frame"))
+       (= (unchecked-get new-props "zoom")
+          (unchecked-get old-props "zoom"))
+       (identical? (unchecked-get new-props "transforming")
+                   (unchecked-get old-props "transforming"))
+       (= (unchecked-get new-props "parents")
+          (unchecked-get old-props "parents"))
+       (= (unchecked-get new-props "clip")
+          (unchecked-get old-props "clip"))))
+
 (mf/defc grid-display-frame*
-  {::mf/wrap [mf/memo]}
-  [{:keys [frame zoom transforming]}]
+  {::mf/wrap [#(mf/memo' % check-grid-props)]}
+  [{:keys [frame zoom transforming parents clip]}]
   (let [frame-id (:id frame)
-        parents-ref (mf/with-memo [frame-id] (refs/shape-parents frame-id))
-        parents     (mf/deref parents-ref)
-        clip-area (frame-clip-area frame parents)
-        clip-id (dm/str (:id frame) "-grid-clip")
+        clip-id  (dm/str frame-id "-grid-clip")
 
         transform?
         (or (contains? transforming frame-id)
-            (some #(contains? transforming %) (map :id parents)))]
+            (some #(contains? transforming %) parents))]
 
     (when-not transform?
       [:g {:clip-path (dm/fmt "url(#%)" clip-id)}
        [:defs
         [:clipPath {:id clip-id}
-         [:rect {:x (:x clip-area)
-                 :y (:y clip-area)
-                 :width (:width clip-area)
-                 :height (:height clip-area)}]]]
+         [:rect {:x (:x clip)
+                 :y (:y clip)
+                 :width (:width clip)
+                 :height (:height clip)}]]]
 
        (for [[index grid] (->> (:grids frame)
                                (filter :display)
@@ -164,23 +180,53 @@
   (and (some? grids)
        (d/not-empty? (->> grids (filter :display)))))
 
+(defn- get-grid-frame-ids
+  "Ids of the frames of `objects` that show a grid."
+  [objects]
+  (into [] (comp (filter has-grid?) (map :id)) (ctst/get-frames objects)))
+
+(def ^:private grid-frame-ids
+  "Grids are not geometry, so the frames that show one are found in the
+  stored objects: a move converts no frame to page space."
+  (l/derived get-grid-frame-ids refs/workspace-stored-page-objects =))
+
+(defn get-grid-frame
+  "The frame `id` of the page view `objects`, the ids of its parents
+  and the area of it they show. The parents are structure, so they are
+  read from the `stored` objects: only those that clip are read in page
+  space."
+  [stored objects id]
+  (when-let [frame (get objects id)]
+    (let [parents (cfh/get-parent-ids stored id)]
+      {:frame   frame
+       :parents parents
+       :clip    (frame-clip-area frame
+                                 (into []
+                                       (comp (filter #(clips? (get stored %)))
+                                             (keep (d/getf objects)))
+                                       parents))})))
+
 (mf/defc frame-grid*
   {::mf/wrap [mf/memo]}
   [{:keys [zoom transform selected focus vbox clip-rulers] :or {clip-rulers false}}]
-  (let [frames        (mf/deref refs/workspace-frames)
-        frames        (mf/with-memo [frames]
-                        (into [] (filter has-grid?) frames))
+  (let [frame-ids     (mf/deref grid-frame-ids)
+        stored        (mf/deref refs/workspace-stored-page-objects)
+        objects       (mf/deref refs/workspace-page-objects)
+        grids         (mf/with-memo [frame-ids stored objects]
+                        (into [] (keep #(get-grid-frame stored objects %)) frame-ids))
         transforming  (when (some? transform) selected)]
 
     [:g.grid-display {:style {:pointer-events "none"}
                       :clip-path (when clip-rulers "url(#clip-frame-grid)")}
      (when clip-rulers
        [:> rulers/rulers-clip-path* {:id "clip-frame-grid" :vbox vbox :zoom zoom}])
-     (for [frame frames]
+     (for [{:keys [frame parents clip]} grids]
        (when (and #_(not (is-transform? frame))
               (not (ctst/rotated-frame? frame))
                   (or (empty? focus) (contains? focus (:id frame))))
          [:> grid-display-frame* {:key (str "grid-" (:id frame))
                                   :zoom zoom
                                   :frame frame
+                                  :parents parents
+                                  :clip clip
                                   :transforming transforming}]))]))
