@@ -454,19 +454,17 @@ pub extern "C" fn set_shape_masked_group(masked: bool) -> Result<()> {
 #[wasm_error]
 pub extern "C" fn set_shape_selrect(left: f32, top: f32, right: f32, bottom: f32) -> Result<()> {
     let selrect = math::Rect::from_ltrb(left, top, right, bottom);
-    let moves_contents = with_state!(state, {
+    with_state!(state, {
         state.touch_board_contents(|shape| {
             shapes::Shape::space_matrix_for(&selrect, &shape.transform)
-        })
+        });
     });
     with_current_shape_mut!(state, |shape: &mut Shape| {
         shape.set_selrect(left, top, right, bottom);
     });
-    if moves_contents {
-        with_state!(state, {
-            state.refresh_current_board_contents();
-        });
-    }
+    with_state!(state, {
+        state.refresh_current_board_contents();
+    });
     Ok(())
 }
 
@@ -499,19 +497,17 @@ pub extern "C" fn set_shape_transform(
     f: f32,
 ) -> Result<()> {
     let transform = Matrix::new_all(a, c, e, b, d, f, 0.0, 0.0, 1.0);
-    let moves_contents = with_state!(state, {
+    with_state!(state, {
         state.touch_board_contents(|shape| {
             shapes::Shape::space_matrix_for(&shape.selrect, &transform)
-        })
+        });
     });
     with_current_shape_mut!(state, |shape: &mut Shape| {
         shape.set_transform(a, b, c, d, e, f);
     });
-    if moves_contents {
-        with_state!(state, {
-            state.refresh_current_board_contents();
-        });
-    }
+    with_state!(state, {
+        state.refresh_current_board_contents();
+    });
     Ok(())
 }
 

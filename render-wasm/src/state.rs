@@ -12,7 +12,7 @@ pub use ui::UIState;
 use crate::error::{Error, Result};
 use crate::render::raster::RasterFormat;
 use crate::render::FrameType;
-use crate::shapes::{grid_layout::grid_cell_data, FontFamily, Shape, Type};
+use crate::shapes::{grid_layout::grid_cell_data, BoardLink, FontFamily, Shape, Type};
 use crate::uuid::Uuid;
 use crate::{get_render_state, get_resources, has_render_state, tiles};
 
@@ -340,15 +340,16 @@ impl State {
         }
     }
 
-    /// Turns board-space geometry on or off. Turning it on computes the
-    /// board matrix of every shape, so call it once the shapes are loaded.
+    /// Turns board-space geometry on or off. Turning it on links every
+    /// shape to the space of its board, so call it once the shapes are
+    /// loaded.
     pub fn set_board_space(&mut self, enabled: bool) {
         self.board_space = enabled;
         if enabled {
-            self.refresh_board_matrices(&Uuid::nil(), None);
+            self.refresh_board_matrices(&Uuid::nil(), BoardLink::Page);
         } else {
             for shape in self.shapes.iter_mut() {
-                shape.set_board_matrix(None);
+                shape.unlink_board();
             }
         }
     }
@@ -370,22 +371,23 @@ impl State {
         result
     }
 
-    /// Sets the board matrix of `id` and its descendants, starting from
-    /// the space its parent gives its children.
+    /// Links `id` and its descendants to the spaces of their boards,
+    /// starting from the space its parent gives its children.
     pub fn refresh_board_matrices_from(&mut self, id: &Uuid) {
-        let space = self
+        let link = self
             .shapes
             .get_raw(id)
             .and_then(|shape| shape.parent_id)
-            .and_then(|parent_id| self.shapes.get_raw(&parent_id))
-            .and_then(|parent| parent.children_space());
-        self.refresh_board_matrices(id, space);
+            .and_then(|parent_id| self.shapes.get_mut(&parent_id))
+            .map(|parent| parent.children_link())
+            .unwrap_or_default();
+        self.refresh_board_matrices(id, link);
     }
 
-    fn refresh_board_matrices(&mut self, id: &Uuid, space: Option<Matrix>) {
+    fn refresh_board_matrices(&mut self, id: &Uuid, link: BoardLink) {
         let mut seen = HashSet::new();
-        let mut pending = vec![(*id, space)];
-        while let Some((id, space)) = pending.pop() {
+        let mut pending = vec![(*id, link)];
+        while let Some((id, link)) = pending.pop() {
             if !seen.insert(id) {
                 continue;
             }
@@ -393,19 +395,23 @@ impl State {
                 continue;
             };
             if !id.is_nil() {
-                shape.set_board_matrix(space);
+                shape.link_board(link);
             }
-            let children_space = shape.children_space();
-            pending.extend(shape.children.iter().map(|child| (*child, children_space)));
+            let children_link = shape.children_link();
+            pending.extend(
+                shape
+                    .children
+                    .iter()
+                    .map(|child| (*child, children_link.clone())),
+            );
         }
     }
 
     /// Called before the selrect or transform of the current shape
     /// changes. When it is a board with contents and `next_space`, its
     /// space after the change, differs from the current one, touches the
-    /// contents while they are still in place and returns true: the
-    /// caller then calls `refresh_current_board_contents` after the
-    /// change.
+    /// board while its contents are still in place and returns true. The
+    /// caller calls `refresh_current_board_contents` after the change.
     pub fn touch_board_contents(&mut self, next_space: impl Fn(&Shape) -> Matrix) -> bool {
         if !self.board_space || self.loading {
             return false;
@@ -420,15 +426,23 @@ impl State {
             return false;
         }
         let id = shape.id;
-        for descendant in self.subtree_ids(&id).into_iter().skip(1) {
-            self.touch_shape(descendant);
-        }
+        // The board's extents cover what its contents paint, so touching
+        // the board evicts their tiles. The contents keep their entries in
+        // the tile index: drawing takes only the root shapes from it, and
+        // a stale entry only widens what its shape evicts when it changes.
+        self.touch_shape(id);
         true
     }
 
+    /// Lets the contents of the current shape follow a change of its
+    /// selrect or transform: a board moves the space they link to, so
+    /// none of them is visited.
     pub fn refresh_current_board_contents(&mut self) {
-        if let Some(id) = self.current_id {
-            self.refresh_board_matrices_from(&id);
+        if !self.board_space || self.loading {
+            return;
+        }
+        if let Some(shape) = self.current_shape() {
+            shape.sync_space();
         }
     }
 
@@ -543,6 +557,7 @@ mod tests {
     use super::*;
     use crate::math::Rect;
     use crate::shapes::Frame;
+    use std::rc::Rc;
 
     const TOLERANCE: f32 = 1e-3;
 
@@ -699,7 +714,26 @@ mod tests {
     }
 
     fn cached_extrect(state: &State, id: &Uuid) -> Option<Rect> {
-        *state.shapes.get(id).expect("shape").extrect_cache.borrow()
+        state
+            .shapes
+            .get(id)
+            .expect("shape")
+            .extrect_cache
+            .borrow()
+            .map(|cached| cached.rect)
+    }
+
+    /// Replaces the cached extrect of `id` with `rect`, so a later read
+    /// tells a moved cache from one computed again.
+    fn plant_extrect(state: &State, id: &Uuid, rect: Rect) {
+        let shape = state.shapes.get(id).expect("shape");
+        shape.extrect(&state.shapes, 1.0);
+        shape
+            .extrect_cache
+            .borrow_mut()
+            .as_mut()
+            .expect("cached")
+            .rect = rect;
     }
 
     /// The extrect of `id` computed again, with every cache dropped.
@@ -747,8 +781,12 @@ mod tests {
             Rect::from_xywh(150.0, 80.0, 200.0, 100.0),
         );
         for id in [rect, nested, inner] {
-            let cached = cached_extrect(&state, &id).expect("the move keeps the cache");
-            assert!(rect_close(cached, fresh_extrect(&state, &id)));
+            let extrect = state
+                .shapes
+                .get(&id)
+                .expect("shape")
+                .extrect(&state.shapes, 1.0);
+            assert!(rect_close(extrect, fresh_extrect(&state, &id)));
         }
         assert!(rect_close(
             cached_extrect(&state, &inner).expect("inner"),
@@ -757,14 +795,129 @@ mod tests {
     }
 
     #[test]
-    fn rotating_a_board_drops_the_cached_extrects_of_its_contents() {
-        let (mut state, [board, rect, _, _]) = nested_state();
+    fn moving_a_board_offsets_the_cached_extrects_instead_of_computing_them() {
+        let (mut state, [board, _, _, inner]) = nested_state();
         state.set_board_space(true);
+        let planted = Rect::from_xywh(0.0, 0.0, 1.0, 1.0);
+        plant_extrect(&state, &inner, planted);
+        move_board(
+            &mut state,
+            board,
+            Rect::from_xywh(150.0, 80.0, 200.0, 100.0),
+        );
+        let extrect = state
+            .shapes
+            .get(&inner)
+            .expect("inner")
+            .extrect(&state.shapes, 1.0);
+        assert!(rect_close(extrect, Rect::from_xywh(50.0, 30.0, 1.0, 1.0)));
+    }
+
+    #[test]
+    fn moving_a_board_leaves_its_contents_as_they_are() {
+        let (mut state, [board, rect, nested, inner]) = nested_state();
+        state.set_board_space(true);
+        let before: Vec<_> = [rect, nested, inner]
+            .iter()
+            .map(|id| state.shapes.get_raw(id).expect("shape").selrect)
+            .collect();
+        move_board(
+            &mut state,
+            board,
+            Rect::from_xywh(150.0, 80.0, 200.0, 100.0),
+        );
+        let after: Vec<_> = [rect, nested, inner]
+            .iter()
+            .map(|id| state.shapes.get_raw(id).expect("shape").selrect)
+            .collect();
+        assert_eq!(before, after);
+        let board_space = state
+            .shapes
+            .get_raw(&board)
+            .expect("board")
+            .clone()
+            .children_link();
+        let rect_space = state.shapes.get_raw(&rect).expect("rect").board_link();
+        assert!(Rc::ptr_eq(
+            board_space.space().expect("board space"),
+            rect_space.space().expect("rect space")
+        ));
+    }
+
+    #[test]
+    fn a_board_moved_before_it_had_contents_gives_them_its_new_space() {
+        let (mut state, [board, _, _, _]) = nested_state();
+        state.set_board_space(true);
+        let empty = Uuid::new_v4();
+        add_shape(&mut state, empty, board, true, (0.0, 0.0, 10.0, 10.0));
+        state.use_shape(empty);
+        state.shapes.get_mut(&empty).expect("empty").parent_id = None;
+        state.set_parent_for_current_shape(board);
+        move_board(&mut state, empty, Rect::from_xywh(5.0, 5.0, 10.0, 10.0));
+        let child = Uuid::new_v4();
+        add_shape(&mut state, child, empty, false, (1.0, 1.0, 2.0, 2.0));
+        state.use_shape(child);
+        state.shapes.get_mut(&child).expect("child").parent_id = None;
+        state.set_parent_for_current_shape(empty);
+        assert!(rect_close(
+            world(&state, &child),
+            Rect::from_xywh(106.0, 56.0, 2.0, 2.0)
+        ));
+    }
+
+    #[test]
+    fn moving_a_nested_board_to_another_board_brings_its_contents() {
+        let (mut state, [board, _, nested, inner]) = nested_state();
+        state.set_board_space(true);
+        let other = Uuid::new_v4();
+        add_shape(
+            &mut state,
+            other,
+            Uuid::nil(),
+            true,
+            (500.0, 500.0, 100.0, 100.0),
+        );
+        state.use_shape(other);
+        state.set_parent_for_current_shape(Uuid::nil());
+        state.use_shape(nested);
+        state.set_parent_for_current_shape(other);
         state
             .shapes
-            .get(&rect)
-            .expect("rect")
-            .extrect(&state.shapes, 1.0);
+            .get_mut(&board)
+            .expect("board")
+            .children
+            .retain(|id| *id != nested);
+        state
+            .shapes
+            .get_mut(&other)
+            .expect("other")
+            .add_child(nested);
+        assert!(rect_close(
+            world(&state, &inner),
+            Rect::from_xywh(541.0, 502.0, 3.0, 4.0)
+        ));
+    }
+
+    #[test]
+    fn turning_board_space_off_puts_every_shape_on_the_page() {
+        let (mut state, [_, rect, _, inner]) = nested_state();
+        state.set_board_space(true);
+        state.set_board_space(false);
+        assert!(rect_close(
+            world(&state, &rect),
+            Rect::from_xywh(10.0, 20.0, 30.0, 40.0)
+        ));
+        assert!(rect_close(
+            world(&state, &inner),
+            Rect::from_xywh(1.0, 2.0, 3.0, 4.0)
+        ));
+    }
+
+    #[test]
+    fn rotating_a_board_computes_the_extrects_of_its_contents_again() {
+        let (mut state, [board, rect, _, _]) = nested_state();
+        state.set_board_space(true);
+        plant_extrect(&state, &rect, Rect::from_xywh(0.0, 0.0, 1.0, 1.0));
         state.use_shape(board);
         let rotation = Matrix::new_all(0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
         let board_selrect = state.shapes.get(&board).expect("board").selrect;
@@ -774,7 +927,12 @@ mod tests {
             .expect("board")
             .set_transform(0.0, 1.0, -1.0, 0.0, 0.0, 0.0);
         state.refresh_current_board_contents();
-        assert_eq!(cached_extrect(&state, &rect), None);
+        let extrect = state
+            .shapes
+            .get(&rect)
+            .expect("rect")
+            .extrect(&state.shapes, 1.0);
+        assert!(rect_close(extrect, fresh_extrect(&state, &rect)));
     }
 
     #[test]
@@ -785,10 +943,7 @@ mod tests {
         shape.extrect(&state.shapes, 1.0);
         let moved = shape.transformed(Some(&Matrix::translate((5.0, 3.0))), None);
         assert!(rect_close(
-            moved
-                .extrect_cache
-                .borrow()
-                .expect("the move keeps the cache"),
+            moved.extrect(&state.shapes, 1.0),
             Rect::from_xywh(115.0, 73.0, 30.0, 40.0)
         ));
     }

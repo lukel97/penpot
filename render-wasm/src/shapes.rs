@@ -4,12 +4,14 @@ use indexmap::IndexSet;
 
 use crate::uuid::Uuid;
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::iter::once;
+use std::rc::Rc;
 
 mod blend;
 mod blurs;
+mod board_space;
 mod bools;
 mod corners;
 mod fills;
@@ -33,6 +35,7 @@ mod transform;
 
 pub use blend::*;
 pub use blurs::{radius_to_sigma, Blur, BlurType};
+pub use board_space::{BoardLink, BoardSpace};
 pub use bools::*;
 pub use corners::*;
 pub use fills::*;
@@ -197,19 +200,31 @@ pub struct Shape {
     pub svg_attrs: Option<SvgAttrs>,
     pub shadows: Vec<Shadow>,
     pub layout_item: Option<LayoutItem>,
-    pub bounds: OnceCell<math::Bounds>,
-    pub extrect_cache: RefCell<Option<math::Rect>>,
+    /// World bounds with the stamp of the board matrix they used.
+    bounds: Cell<Option<(math::Bounds, u64)>>,
+    pub extrect_cache: RefCell<Option<CachedExtrect>>,
     pub svg_transform: Option<Matrix>,
-    /// World matrix of the space the shape's geometry is stored in: the
-    /// space of its nearest board when the file uses board-space geometry
-    /// (see `State::set_board_space`). `None` is the page space.
-    pub board_matrix: Option<Matrix>,
+    /// The space the shape's geometry is stored in: the space of its
+    /// nearest board when the file uses board-space geometry (see
+    /// `State::set_board_space`), the page otherwise.
+    board: BoardLink,
+    /// The space a board opens for its contents, once linked.
+    space: Option<Rc<BoardSpace>>,
     pub ignore_constraints: bool,
     deleted: bool,
     /// Fills from a cold-load batch, held until text content is uploaded and laid out.
     deferred_batch_fills: Option<Vec<Fill>>,
     /// Strokes from a cold-load batch, applied together with deferred fills.
     deferred_batch_strokes: Option<Vec<Stroke>>,
+}
+
+/// A computed extrect, with the board matrix it was computed under and
+/// that matrix's stamp.
+#[derive(Debug, Clone, Copy)]
+pub struct CachedExtrect {
+    pub rect: math::Rect,
+    stamp: u64,
+    matrix: Option<Matrix>,
 }
 
 // Returns all ancestor shapes of this shape, traversing up the parent hierarchy
@@ -308,10 +323,11 @@ impl Shape {
             svg_attrs: None,
             shadows: Vec::with_capacity(1),
             layout_item: None,
-            bounds: OnceCell::new(),
+            bounds: Cell::new(None),
             extrect_cache: RefCell::new(None),
             svg_transform: None,
-            board_matrix: None,
+            board: BoardLink::Page,
+            space: None,
             ignore_constraints: false,
             deleted: false,
             deferred_batch_fills: None,
@@ -340,7 +356,7 @@ impl Shape {
     }
 
     pub fn invalidate_bounds(&mut self) {
-        self.bounds = OnceCell::new();
+        self.bounds.set(None);
     }
 
     pub fn invalidate_extrect(&mut self) {
@@ -921,7 +937,15 @@ impl Shape {
     }
 
     pub fn bounds(&self) -> Bounds {
-        *self.bounds.get_or_init(|| self.calculate_bounds(true))
+        let stamp = self.board.resolve().1;
+        match self.bounds.get() {
+            Some((bounds, at)) if at == stamp => bounds,
+            _ => {
+                let bounds = self.calculate_bounds(true);
+                self.bounds.set(Some((bounds, stamp)));
+                bounds
+            }
+        }
     }
 
     pub fn selrect(&self) -> math::Rect {
@@ -931,7 +955,7 @@ impl Shape {
     /// The selrect on the page: the bounding box of the selrect under the
     /// board matrix. Without one it is the selrect.
     pub fn world_selrect(&self) -> math::Rect {
-        match &self.board_matrix {
+        match &self.board_matrix() {
             None => self.selrect,
             Some(matrix) => matrix.map_rect(self.selrect).0,
         }
@@ -1163,13 +1187,35 @@ impl Shape {
 
     pub fn calculate_extrect(&self, shapes_pool: ShapesPoolRef, scale: f32) -> math::Rect {
         // `scale` is forwarded to children but intentionally NOT part of the cache key.
-        if let Some(cached_extrect) = *self.extrect_cache.borrow() {
-            return cached_extrect;
+        let (matrix, stamp) = self.board.resolve();
+        let cached = *self.extrect_cache.borrow();
+        if let Some(cached) = cached {
+            if cached.stamp == stamp {
+                return cached.rect;
+            }
+            // When the board matrix only moved, as when a board moves,
+            // the cached extrect moves by the same offset: the whole
+            // subtree of a moved board moves with it, so an extrect that
+            // joins its children stays right.
+            if let Some((tx, ty)) = translation_between(cached.matrix.as_ref(), matrix.as_ref()) {
+                let mut rect = cached.rect;
+                rect.offset((tx, ty));
+                *self.extrect_cache.borrow_mut() = Some(CachedExtrect {
+                    rect,
+                    stamp,
+                    matrix,
+                });
+                return rect;
+            }
         }
 
         let extrect = self.calculate_extrect_uncached(shapes_pool, scale);
 
-        *self.extrect_cache.borrow_mut() = Some(extrect);
+        *self.extrect_cache.borrow_mut() = Some(CachedExtrect {
+            rect: extrect,
+            stamp,
+            matrix,
+        });
         extrect
     }
 
@@ -1297,7 +1343,7 @@ impl Shape {
     // TODO: This can be used in more places
     pub fn centered_transform(&self) -> Matrix {
         let mut matrix = self.local_centered_transform();
-        if let Some(board_matrix) = &self.board_matrix {
+        if let Some(board_matrix) = &self.board_matrix() {
             matrix.post_concat(board_matrix);
         }
         matrix
@@ -1305,30 +1351,69 @@ impl Shape {
 
     /// True when the stored geometry differs from the page geometry.
     pub fn has_world_transform(&self) -> bool {
-        !self.transform.is_identity() || self.board_matrix.is_some()
+        !self.transform.is_identity() || self.board_matrix().is_some()
     }
 
-    /// Sets the world matrix of the space the shape is stored in. When
-    /// the new matrix only translates the old one, as when its board
-    /// moves, the cached extrect moves with it: the whole subtree under a
-    /// moved board moves by the same offset, so the children it joins stay
-    /// inside it.
+    /// World matrix of the space the shape's geometry is stored in,
+    /// `None` for the page.
+    pub fn board_matrix(&self) -> Option<Matrix> {
+        self.board.matrix()
+    }
+
+    /// Gives the shape a board matrix of its own, out of any shared
+    /// space. The cached bounds and extrect follow on their next read.
     pub fn set_board_matrix(&mut self, matrix: Option<Matrix>) {
-        let matrix = matrix.filter(|m| !m.is_identity());
-        if self.board_matrix == matrix {
-            return;
+        if self.board_matrix() != matrix.filter(|m| !m.is_identity()) {
+            self.board = BoardLink::fixed(matrix);
         }
-        let offset = translation_between(self.board_matrix.as_ref(), matrix.as_ref());
-        self.board_matrix = matrix;
-        self.invalidate_bounds();
-        match offset {
-            Some((tx, ty)) => {
-                if let Some(rect) = self.extrect_cache.borrow_mut().as_mut() {
-                    rect.offset((tx, ty));
-                }
+    }
+
+    #[cfg(test)]
+    pub fn board_link(&self) -> &BoardLink {
+        &self.board
+    }
+
+    /// Stores the shape in the space `link` gives. A board also stores
+    /// its own space there, so its contents follow.
+    pub fn link_board(&mut self, link: BoardLink) {
+        if let Some(space) = &self.space {
+            space.set_parent(link.space().cloned());
+        }
+        self.board = link;
+    }
+
+    /// The link for the children of the shape: the space a board opens,
+    /// made on first use, or the shape's own space for other shapes.
+    pub fn children_link(&mut self) -> BoardLink {
+        if !matches!(self.shape_type, Type::Frame(_)) || self.id.is_nil() {
+            return self.board.clone();
+        }
+        if let BoardLink::Fixed(..) = self.board {
+            return BoardLink::fixed(self.children_space());
+        }
+        let space = match &self.space {
+            Some(space) => Rc::clone(space),
+            None => {
+                let space = BoardSpace::new(self.space_matrix(), self.board.space().cloned());
+                self.space = Some(Rc::clone(&space));
+                space
             }
-            None => self.invalidate_extrect(),
+        };
+        BoardLink::Space(space)
+    }
+
+    /// Updates the space a board opens after its selrect or transform
+    /// changed: its contents follow without being visited.
+    pub fn sync_space(&self) {
+        if let Some(space) = &self.space {
+            space.set_local(self.space_matrix());
         }
+    }
+
+    /// Moves the shape back to the page and forgets its space.
+    pub fn unlink_board(&mut self) {
+        self.board = BoardLink::Page;
+        self.space = None;
     }
 
     /// Space matrix of a board with `selrect` and `transform`: `[T | o]`,
@@ -1362,12 +1447,12 @@ impl Shape {
         match self.shape_type {
             Type::Frame(_) => {
                 let mut matrix = self.space_matrix();
-                if let Some(board_matrix) = &self.board_matrix {
+                if let Some(board_matrix) = &self.board_matrix() {
                     matrix.post_concat(board_matrix);
                 }
                 Some(matrix).filter(|m| !m.is_identity())
             }
-            _ => self.board_matrix,
+            _ => self.board_matrix(),
         }
     }
 
@@ -1375,7 +1460,7 @@ impl Shape {
     /// moves its board matrix for a translation, and applies the
     /// transform in its own space otherwise.
     pub fn apply_world_transform(&mut self, transform: &Matrix) {
-        match self.board_matrix {
+        match self.board_matrix() {
             None => self.apply_transform(transform),
             Some(board_matrix) if math::is_move_only_matrix(transform) => {
                 self.set_board_matrix(Some(Matrix::concat(transform, &board_matrix)));
@@ -1832,13 +1917,8 @@ impl Shape {
         if math::is_move_only_matrix(transform) {
             let tx = transform.translate_x();
             let ty = transform.translate_y();
-            if let Some(rect) = self.extrect_cache.borrow_mut().as_mut() {
-                *rect = math::Rect::from_xywh(
-                    rect.left + tx,
-                    rect.top + ty,
-                    rect.width(),
-                    rect.height(),
-                );
+            if let Some(cached) = self.extrect_cache.borrow_mut().as_mut() {
+                cached.rect.offset((tx, ty));
             }
             self.invalidate_bounds();
         } else {
