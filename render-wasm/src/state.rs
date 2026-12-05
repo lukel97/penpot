@@ -1,10 +1,11 @@
 use skia_safe::{self as skia, textlayout::FontCollection, Matrix, Path, Point};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-mod id_hash;
+pub(crate) mod id_hash;
 mod shapes_pool;
 mod text_editor;
 mod ui;
+use id_hash::IdSet;
 pub use shapes_pool::{ShapesPool, ShapesPoolMutRef, ShapesPoolRef};
 pub use text_editor::*;
 pub use ui::RulerState;
@@ -358,7 +359,7 @@ impl State {
     /// `id` and all its descendants.
     fn subtree_ids(&self, id: &Uuid) -> Vec<Uuid> {
         let mut result = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = IdSet::default();
         let mut pending = vec![*id];
         while let Some(id) = pending.pop() {
             if !seen.insert(id) {
@@ -386,7 +387,7 @@ impl State {
     }
 
     fn refresh_board_matrices(&mut self, id: &Uuid, link: BoardLink) {
-        let mut seen = HashSet::new();
+        let mut seen = IdSet::default();
         let mut pending = vec![(*id, link)];
         while let Some((id, link)) = pending.pop() {
             if !seen.insert(id) {

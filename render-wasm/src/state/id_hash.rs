@@ -1,9 +1,9 @@
-//! A fast hasher for the shapes pool's own keys: shape indices and shape
-//! ids. Neither comes from untrusted input, so the pool does not need the
-//! flood resistance of the default SipHash, which costs a lot when every
-//! shape lookup and every modifier goes through a map.
+//! A fast hasher for the renderer's own keys: shape indices, shape ids
+//! and tiles. None comes from untrusted input, so the maps do not need
+//! the flood resistance of the default SipHash, which costs a lot when
+//! every shape lookup and every modifier goes through a map.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// Multiply-rotate hasher in the style of `rustc-hash`.
@@ -80,10 +80,12 @@ impl Hasher for IdHasher {
 
 pub type IdBuildHasher = BuildHasherDefault<IdHasher>;
 pub type IdMap<K, V> = HashMap<K, V, IdBuildHasher>;
+pub type IdSet<K> = HashSet<K, IdBuildHasher>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tiles::Tile;
     use crate::uuid::Uuid;
     use std::collections::HashSet;
     use std::hash::{BuildHasher, Hash};
@@ -123,6 +125,15 @@ mod tests {
         assert_spread(
             (0..1024u64)
                 .map(|i| hash_of(Uuid::from_u64_pair(high, low + i)))
+                .collect(),
+        );
+    }
+
+    #[test]
+    fn neighbouring_tiles_spread_over_buckets_and_tags() {
+        assert_spread(
+            (0..32)
+                .flat_map(|x| (0..32).map(move |y| hash_of(Tile(x - 16, y - 16))))
                 .collect(),
         );
     }
