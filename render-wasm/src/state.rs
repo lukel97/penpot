@@ -1,6 +1,7 @@
 use skia_safe::{self as skia, textlayout::FontCollection, Matrix, Path, Point};
 use std::collections::{HashMap, HashSet};
 
+mod id_hash;
 mod shapes_pool;
 mod text_editor;
 mod ui;
