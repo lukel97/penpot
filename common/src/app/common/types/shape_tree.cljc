@@ -491,23 +491,103 @@
                 (map identity)
                 (remove :hide-in-viewer))))))
 
+;; --- Structure epochs
+;;
+;; Objects maps that hold the same shapes, in the same tree, with the
+;; same attributes but for their geometry, share a structure epoch. Code
+;; that derives something from objects without reading geometry can
+;; keep its result while the epoch stays: moving a board does not walk
+;; what it holds again.
+;;
+;; The page index gives each objects map it makes an epoch. Changes
+;; that only set geometry keep the epoch of the previous objects; any
+;; other change starts a new one. Objects made any other way have no
+;; epoch, so derived results compute again.
+
+(def geometry-attrs
+  "Attributes a move, a resize or a change of space rewrites."
+  #{:x :y :width :height :selrect :points :transform :transform-inverse
+    :rotation :flip-x :flip-y :position-data :svg-viewbox})
+
+#?(:cljs
+   (def ^:private epochs
+     "Objects => structure epoch, a token compared by identity."
+     (js/WeakMap.)))
+
+(defn structure-epoch
+  "The structure epoch of `objects`, or nil when it is unknown. Always
+  nil on the backend."
+  [#?(:cljs objects :clj _objects)]
+  #?(:cljs (when (some? objects) (.get ^js epochs objects))
+     :clj nil))
+
+(defn geometry-only-changes?
+  "True when `changes` only set geometry attributes of existing shapes
+  or recompute the geometry of groups (`:reg-objects`)."
+  [changes]
+  (every? (fn [{:keys [type operations]}]
+            (case type
+              :mod-obj     (every? #(and (= :set (:type %))
+                                         (contains? geometry-attrs (:attr %)))
+                                   operations)
+              :reg-objects true
+              false))
+          changes))
+
+(defn- with-epoch
+  [objects #?(:cljs epoch :clj _epoch)]
+  #?(:cljs (.set ^js epochs objects (or epoch #js {})))
+  objects)
+
+(defn memoize-structure
+  "Wraps `f`, a function of objects, so that it runs again only when the
+  structure epoch of its argument changes: its result may only depend on
+  what geometry-only changes keep."
+  [f]
+  (let [last (volatile! nil)]
+    (fn [objects]
+      (let [epoch    (structure-epoch objects)
+            previous @last]
+        (if (and (some? epoch)
+                 (some? previous)
+                 (identical? epoch (nth previous 0)))
+          (nth previous 1)
+          (let [result (f objects)]
+            (vreset! last [epoch result])
+            result))))))
+
 (defn start-page-index
   [objects]
-  (with-meta objects {::index-frames (into [] (get-frames objects {:ignore-index? true}))}))
+  (-> (with-meta objects {::index-frames (into [] (get-frames objects {:ignore-index? true}))})
+      (with-epoch nil)))
 
 (defn update-page-index
   "Lazy, so pages that are not open are not decoded. The index reads
-  from the returned objects, so decoded shapes are shared with them."
-  [objects]
-  (let [self    (volatile! nil)
-        objects (with-meta objects
-                  {::index-frames (lazy-seq (get-frames @self {:ignore-index? true}))})]
-    (vreset! self objects)
-    objects))
+  from the returned objects, so decoded shapes are shared with them.
+  `previous` are the objects the changes applied to, and
+  `geometry-only?` tells the changes only set geometry."
+  ([objects]
+   (update-page-index objects nil))
+  ([objects {:keys [previous geometry-only?]}]
+   (let [self    (volatile! nil)
+         objects (with-meta objects
+                   {::index-frames (lazy-seq (get-frames @self {:ignore-index? true}))})]
+     (vreset! self objects)
+     (with-epoch objects (when geometry-only? (structure-epoch previous))))))
 
 (defn update-object-indices
-  [file page-id]
-  (d/update-in-when file [:pages-index page-id :objects] update-page-index))
+  "Updates the index of the page `page-id` of `file`. `changes` are the
+  changes applied to `previous-file` for that page, when known."
+  ([file page-id]
+   (update-object-indices file page-id nil nil))
+  ([file page-id previous-file changes]
+   (let [previous (dm/get-in previous-file [:pages-index page-id :objects])]
+     (d/update-in-when file [:pages-index page-id :objects]
+                       update-page-index
+                       {:previous       previous
+                        :geometry-only? (and (some? previous)
+                                             (seq changes)
+                                             (geometry-only-changes? changes))}))))
 
 (defn rotated-frame?
   [frame]
