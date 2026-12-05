@@ -471,9 +471,15 @@
    normal zoom, but on a zoomed-in view (>1000%) it is a heavy upscale that
    flashes crisp->blurry->crisp. Reusing the Backbuffer is pixel-identical at
    any zoom. Only valid on a stable viewbox; pan/zoom must keep using the atlas
-   blit, whose preview tracks the moving viewport."
+   blit, whose preview tracks the moving viewport.
+
+   Skipped while a render is pending: it draws the UI overlay itself when
+   it presents, and its Backbuffer may be half built. Each move of a drag
+   requests a render and then moves the ruler selection, so this saves a
+   second compose of the frame per move."
   []
-  (when (wasm/live?)
+  (when (and (wasm/live?)
+             (not (render-pending?)))
     (h/call wasm/internal-module "_render_from_backbuffer")))
 
 (defn render-text-editor-overlay!
