@@ -9,6 +9,7 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.features :as cfeat]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.changes :as cpc]
    [app.common.files.comp-processors :as cfcp]
    [app.common.files.defaults :as cfd]
@@ -2522,6 +2523,17 @@
                 (cond-> page
                   (seq ids) (assoc :objects objects)))))))
 
+;; Board-space geometry is stored in the space of the board named by
+;; `:frame-id`, so a stale value would place the shape wrongly once
+;; files are stored in board space. Nothing checks it by default.
+(defmethod migrate-data "0041-repair-stale-frame-ids"
+  [data _]
+  (letfn [(update-container [container]
+            (d/update-when container :objects cfbs/repair-frame-ids))]
+    (-> data
+        (update :pages-index d/update-vals update-container)
+        (d/update-when :components d/update-vals update-container))))
+
 (def available-migrations
   (into (d/ordered-set)
         ["legacy-2"
@@ -2617,4 +2629,5 @@
          "0037-fix-shape-svg-attrs-and-defs-v2"
          "0038-sanitize-variant-property-text"
          "0039-align-variant-component-names"
-         "0040-repair-collapsed-layout-children"]))
+         "0040-repair-collapsed-layout-children"
+         "0041-repair-stale-frame-ids"]))

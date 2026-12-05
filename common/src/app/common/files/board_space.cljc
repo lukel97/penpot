@@ -104,6 +104,52 @@
                objects
                objects)))
 
+(defn- nearest-board-id
+  "Id of the nearest board among the ancestors of shape `id`, the root
+  frame at the top. A shape whose parent chain is broken keeps the
+  `:frame-id` it has."
+  [objects id cache]
+  (loop [id id depth 0 pending []]
+    (let [cached (get @cache id)]
+      (if (some? cached)
+        (do (run! #(vswap! cache assoc % cached) pending) cached)
+        (let [shape     (get objects id)
+              parent-id (get shape :parent-id)
+              parent    (get objects parent-id)
+              result    (cond
+                          (= parent-id uuid/zero)
+                          uuid/zero
+
+                          (or (nil? parent) (= parent-id id) (> depth 256))
+                          (get shape :frame-id)
+
+                          (gbs/board? parent)
+                          parent-id
+
+                          :else
+                          ::parent)]
+          (if (= result ::parent)
+            (recur parent-id (inc depth) (conj pending id))
+            (do (run! #(vswap! cache assoc % result) (conj pending id))
+                result)))))))
+
+(defn repair-frame-ids
+  "`objects` with the `:frame-id` of every shape naming the nearest board
+  among its ancestors, or the root frame. Board-space geometry is stored
+  in the space of that shape, so a stale value places the shape wrongly.
+  Returns `objects` itself when every value is right."
+  [objects]
+  (let [cache (volatile! {})]
+    (reduce-kv (fn [result id shape]
+                 (if (= id uuid/zero)
+                   result
+                   (let [frame-id (nearest-board-id objects id cache)]
+                     (if (= frame-id (get shape :frame-id))
+                       result
+                       (assoc result id (assoc shape :frame-id frame-id))))))
+               objects
+               objects)))
+
 (defn objects->board-space
   "Converts page-space `objects` to board space."
   [objects]
