@@ -248,11 +248,19 @@
             result))))))
 
 (defn calculate-ignore-tree-wasm
-  "Retrieves a map with the flag `ignore-geometry?` given a tree of modifiers"
+  "Retrieves a map with the flag `ignore-geometry?` given a tree of
+  modifiers. With `:members-only` the walk stays within the shapes that
+  have a transform, for board-space transforms: the contents of a moved
+  board keep their stored geometry and are not written."
   ([transforms objects]
-   (calculate-ignore-tree-wasm transforms objects (cached-transform transforms)))
-  ([transforms objects transform]
+   (calculate-ignore-tree-wasm transforms objects (cached-transform transforms) nil))
+  ([transforms objects transform {:keys [members-only]}]
    (let [order (into {} (map-indexed (fn [i id] [id i])) (keys transforms))
+
+         child-ids
+         (if members-only
+           (fn [shape] (filter #(contains? order %) (:shapes shape)))
+           :shapes)
 
          component-shape
          (fn [shape parent parent-component]
@@ -280,7 +288,7 @@
              (reduce (fn [ignore-tree child]
                        (walk ignore-tree child (component-shape child shape component) latest))
                      ignore-tree
-                     (map (d/getf objects) (:shapes shape)))))
+                     (map (d/getf objects) (child-ids shape)))))
 
          under-transform (volatile! {})
 
@@ -955,7 +963,8 @@
                 (cached-transform transforms)
 
                 ignore-tree
-                (calculate-ignore-tree-wasm transforms objects transform-shape)
+                (calculate-ignore-tree-wasm transforms objects transform-shape
+                                            {:members-only board-space?})
 
                 options
                 (-> params
