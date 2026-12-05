@@ -9,6 +9,7 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.features :as cfeat]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.changes :as cpc]
    [app.common.files.helpers :as cfh]
    [app.common.geom.point :as gpt]
@@ -143,7 +144,8 @@
             ;; are active from team, so in this case it is necesary
             ;; report the whole set of supported features instead of
             ;; the enabled ones.
-            features cfeat/supported-features
+            ;; The viewer reads page geometry
+            features (disj cfeat/supported-features cfbs/feature)
             params'  (cond-> {:file-id file-id :features features}
                        (uuid? share-id)
                        (assoc :share-id share-id))

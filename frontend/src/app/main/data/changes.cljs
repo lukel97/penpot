@@ -90,7 +90,8 @@
     ptk/EffectEvent
     (effect [_ state _]
       (when (wasm.api/initialized?)
-        (let [objects (dsh/lookup-page-objects state)
+        (let [;; render-wasm takes the shapes as stored
+              objects (dsh/lookup-stored-page-objects state)
               shapes
               (into []
                     (keep (fn [{:keys [type id parent-id]}]

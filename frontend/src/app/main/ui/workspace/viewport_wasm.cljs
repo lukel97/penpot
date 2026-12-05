@@ -10,7 +10,9 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.files.board-space :as cfbs]
+   [app.common.files.focus :as cpf]
    [app.common.files.helpers :as cfh]
+   [app.common.files.page-view :as cfpv]
    [app.common.geom.shapes :as gsh]
    [app.common.render-wasm.api.select :as wselect]
    [app.common.types.color :as clr]
@@ -209,6 +211,10 @@
         guides            (get page :guides)
 
         base-objects      (ui-hooks/with-focus-objects objects focus)
+
+        ;; render-wasm draws the shapes as stored
+        wasm-objects      (mf/with-memo [objects focus]
+                            (cpf/focus-objects (cfpv/stored-objects objects) focus))
 
         objects-modified
         (mf/with-memo
@@ -560,7 +566,7 @@
             ;; blank canvas (first load) visible while shapes load.
             ;; The loading overlay is suppressed because on-shapes-ready
             ;; is set.
-            (wasm.api/initialize-viewport base-objects zoom vbox
+            (wasm.api/initialize-viewport wasm-objects zoom vbox
                                           :background background
                                           :board-space? (board-space-data?)
                                           :on-shapes-ready
@@ -573,7 +579,7 @@
             (reset! initialized? true))
 
           (when (and (some? vern) (not= vern (mf/ref-val last-vern-ref)))
-            (wasm.api/initialize-viewport base-objects zoom vbox
+            (wasm.api/initialize-viewport wasm-objects zoom vbox
                                           :background background
                                           :board-space? (board-space-data?))
             (mf/set-ref-val! last-vern-ref vern)))))

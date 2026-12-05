@@ -86,7 +86,9 @@
 
     ptk/WatchEvent
     (watch [_ state _]
-      (let [page (dsh/lookup-page state file-id page-id)
+      (let [;; As stored: the worker replays changes on it, and media
+            ;; collection reads no geometry
+            page (dm/get-in state [:files file-id :data :pages-index page-id])
             uris (into #{} xf:collect-file-media (:objects page))]
         (rx/merge
          (rx/of (ptk/data-event ::initialized page-id))
@@ -237,6 +239,10 @@
     ptk/WatchEvent
     (watch [it state _]
       (let [new-page-id        (uuid/next)
+            ;; The copy is built from the page as stored: the objects
+            ;; it builds are a plain map, which the builder stores as
+            ;; given, so shapes read through a page view would be
+            ;; stored with page geometry.
             fdata              (dsh/lookup-file-data state)
             pages              (get fdata :pages-index)
             page               (get pages page-id)

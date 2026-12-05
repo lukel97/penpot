@@ -76,14 +76,10 @@
   (l/derived :projects st/state))
 
 (def files
-  (l/derived :files st/state))
+  (l/derived dsh/lookup-libraries st/state))
 
 (def file
-  (l/derived (fn [state]
-               (let [file-id (:current-file-id state)
-                     files   (:files state)]
-                 (get files file-id)))
-             st/state))
+  (l/derived dsh/lookup-file st/state))
 
 (def shared-files
   "A derived state that points to the current list of shared
@@ -115,7 +111,7 @@
   "A derived state that contains the currently loaded shared
   libraries with all its content; including the current file"
   (l/derived (fn [state]
-               (let [files   (get state :files)
+               (let [files   (dsh/lookup-libraries state)
                      file-id (get state :current-file-id)]
                  (select-libraries files file-id)))
              st/state))

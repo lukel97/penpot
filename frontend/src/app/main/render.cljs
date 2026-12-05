@@ -17,6 +17,7 @@
    [app.common.data.macros :as dm]
    [app.common.exceptions :as ex]
    [app.common.files.helpers :as cfh]
+   [app.common.files.page-view :as cfpv]
    [app.common.geom.point :as gpt]
    [app.common.geom.rect :as grc]
    [app.common.geom.shapes :as gsh]
@@ -212,13 +213,9 @@
         objects  (assoc objects object-id object)
 
         vector (-> (gpt/point (-> object :selrect :x) (-> object :selrect :y))
-                   (gpt/negate))
+                   (gpt/negate))]
 
-        mod-ids  (cons object-id (cfh/get-children-ids objects object-id))
-
-        updt-fn  #(update %1 %2 gsh/transform-shape (ctm/move-modifiers vector))]
-
-    (reduce updt-fn objects mod-ids)))
+    (cfpv/move-subtree objects object-id vector)))
 
 (mf/defc page-svg
   {::mf/wrap [mf/memo]}
@@ -297,15 +294,9 @@
         delta-bounds (gpt/point (:x bounds) (:y bounds))
         vector (gpt/negate delta-bounds)
 
-        children-ids
-        (cfh/get-children-ids objects frame-id)
-
         objects
         (mf/with-memo [frame-id objects vector]
-          (let [update-fn #(update %1 %2 gsh/transform-shape (ctm/move-modifiers vector))]
-            (->> children-ids
-                 (into [frame-id])
-                 (reduce update-fn objects))))
+          (cfpv/move-subtree objects frame-id vector))
 
         frame
         (mf/with-memo [vector]
@@ -372,9 +363,7 @@
           (mf/use-memo
            (mf/deps vector objects root-shape-id)
            (fn []
-             (let [children-ids (cons root-shape-id (cfh/get-children-ids objects root-shape-id))
-                   update-fn    #(update %1 %2 gsh/transform-shape (ctm/move-modifiers vector))]
-               (reduce update-fn objects children-ids))))
+             (cfpv/move-subtree objects root-shape-id vector)))
 
           root-shape' (get objects root-shape-id)
           width       (* (:width root-shape') zoom)
@@ -427,9 +416,7 @@
           (mf/use-memo
            (mf/deps vector objects root-shape-id)
            (fn []
-             (let [children-ids (cons root-shape-id (cfh/get-children-ids objects root-shape-id))
-                   update-fn    #(update %1 %2 gsh/transform-shape (ctm/move-modifiers vector))]
-               (reduce update-fn objects children-ids))))
+             (cfpv/move-subtree objects root-shape-id vector)))
 
           root-shape' (get objects root-shape-id)
 

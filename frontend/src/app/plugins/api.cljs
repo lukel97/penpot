@@ -203,7 +203,7 @@
                           (map #(obj/get % "$id"))
                           (mapcat #(cfh/get-children-with-self objects %)))
               file-id (:current-file-id @st/state)
-              shared-libs (:files @st/state)]
+              shared-libs (dsh/lookup-libraries @st/state)]
 
           (->> (dwc/extract-all-colors shapes file-id shared-libs)
                (group-by :attrs)
@@ -226,7 +226,7 @@
 
           :else
           (let [file-id (:current-file-id @st/state)
-                shared-libs (:files @st/state)
+                shared-libs (dsh/lookup-libraries @st/state)
                 objects (u/locate-objects)
                 shapes
                 (->> shapes

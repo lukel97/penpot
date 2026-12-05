@@ -9,6 +9,7 @@
    [app.common.data :as d]
    [app.common.files.changes-builder :as pcb]
    [app.common.files.helpers :as cph]
+   [app.common.files.page-view :as cfpv]
    [app.common.geom.matrix :as gmt]
    [app.common.geom.shapes :as gsh]
    [app.common.types.container :as ctn]
@@ -69,7 +70,9 @@
                       ;; Keep path content in world coordinates.
                       (if (cph/path-shape? shape)
                         (flatten-path shape)
-                        (let [content (wasm.api/shape-to-path (:id shape))]
+                        ;; render-wasm returns the content as stored
+                        (let [content (->> (wasm.api/shape-to-path (:id shape))
+                                           (cfpv/stored-content->page objects (:frame-id shape)))]
                           (-> shape
                               (assoc :type :path)
                               (cond-> (cph/text-shape? shape)
@@ -116,7 +119,7 @@
 (defn- make-stroke-paths
   "Given a shape with strokes, returns a vector of new path shapes
    created from each stroke. Uses the provided parent-id and frame-id."
-  [shape parent-id frame-id]
+  [objects shape parent-id frame-id]
   (into []
         (keep-indexed
          (fn [idx stroke]
@@ -128,7 +131,8 @@
                          :name      (str (:name shape) " (stroke)")
                          :parent-id parent-id
                          :frame-id  frame-id
-                         :content   (:content result)
+                         ;; render-wasm returns the content as stored
+                         :content   (cfpv/stored-content->page objects (:frame-id shape) (:content result))
                          :fills     [(stroke->fill stroke)]
                          :strokes   []}
                   (:even-odd? result)
@@ -159,7 +163,7 @@
                     (if (seq (:strokes shape))
                       ;; Shape itself has strokes: create stroke paths as siblings
                       (let [position   (cph/get-position-on-parent objects shape-id)
-                            new-shapes (make-stroke-paths shape (:parent-id shape) (:frame-id shape))]
+                            new-shapes (make-stroke-paths objects shape (:parent-id shape) (:frame-id shape))]
                         (-> acc
                             (update :entries into (map-indexed #(hash-map :new-shape %2 :index (+ (inc position) %1)) new-shapes))
                             (update :updated-ids conj shape-id)))
@@ -170,7 +174,8 @@
                             group-id   (uuid/next)
                             new-shapes (into []
                                              (mapcat (fn [cid]
-                                                       (make-stroke-paths (get objects cid)
+                                                       (make-stroke-paths objects
+                                                                          (get objects cid)
                                                                           group-id
                                                                           (:frame-id shape))))
                                              child-ids)]

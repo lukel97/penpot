@@ -119,6 +119,14 @@
                ::page-view page-view?
                ::applied-changes-count 0)))
 
+(defn with-board-space-objects
+  "Tells the builder that the objects `with-objects` gave it are
+  board-space objects as stored, not a page view: update functions see
+  the shapes as stored, and what the builder derives from them, such as
+  the box of a group it resizes, follows board space."
+  [changes]
+  (vary-meta changes assoc-in [::file-data :options :board-space] true))
+
 (defn with-file-data
   "Sets the file data the builder works on. With board-space data the
   builder works in page space, as `with-objects` does with a page view."

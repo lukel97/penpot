@@ -9,6 +9,7 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.files.helpers :as cfh]
+   [app.common.files.page-view :as cfpv]
    [app.common.files.tokens :as cfo]
    [app.common.geom.matrix :as gmt]
    [app.common.geom.point :as gpt]
@@ -21,22 +22,40 @@
   ([state profile-id]
    (dm/get-in state [:profiles profile-id])))
 
+;; Files with board-space geometry (`fdata/board-space`) are kept in
+;; the state as stored. The lookups of files, libraries, pages and page
+;; objects below return them read with page geometry (see
+;; `app.common.files.page-view`); the lookup of file data returns it as
+;; stored, since most of its readers read no geometry.
+
 (defn lookup-libraries
   "Retrieve all libraries, including the local file."
   [state]
-  (:files state))
+  (cfpv/page-files (:files state)))
 
 (defn lookup-file
   ([state]
    (lookup-file state (:current-file-id state)))
   ([state file-id]
-   (dm/get-in state [:files file-id])))
+   (cfpv/page-file (dm/get-in state [:files file-id]))))
 
 (defn lookup-file-data
+  "The file data as it is stored: in board space for files with
+  board-space geometry. To read the geometry of its shapes, take the
+  page with `get-page` or `lookup-page`, or wrap the data with
+  `cfpv/page-data`."
   ([state]
    (lookup-file-data state (:current-file-id state)))
   ([state file-id]
    (dm/get-in state [:files file-id :data])))
+
+(defn lookup-stored-page-objects
+  "The objects of a page as they are stored: in board space for files
+  with board-space geometry."
+  ([state]
+   (lookup-stored-page-objects state (:current-file-id state) (:current-page-id state)))
+  ([state file-id page-id]
+   (dm/get-in state [:files file-id :data :pages-index page-id :objects])))
 
 ;; TODOstatus perhaps this is not necessary, lookup-tokens-lib should be enough
 (defn lookup-tokens-source-data
@@ -57,7 +76,7 @@
 
 (defn get-page
   [fdata page-id]
-  (dm/get-in fdata [:pages-index page-id]))
+  (dm/get-in (cfpv/page-data fdata) [:pages-index page-id]))
 
 (defn lookup-page
   ([state]
@@ -68,7 +87,7 @@
    (let [file-id (:current-file-id state)]
      (lookup-page state file-id page-id)))
   ([state file-id page-id]
-   (dm/get-in state [:files file-id :data :pages-index page-id])))
+   (get-page (lookup-file-data state file-id) page-id)))
 
 (defn lookup-page-objects
   ([state]

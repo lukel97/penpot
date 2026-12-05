@@ -359,7 +359,7 @@
         file-id    (:current-file-id state)
         page-id    (:current-page-id state)
         page       (dsh/lookup-page state file-id page-id)
-        objects    (dsh/lookup-page-objects state file-id page-id)
+        objects    (dsh/lookup-stored-page-objects state file-id page-id)
         focus      (:workspace-focus-selected state)
         local      (:workspace-local state)
         zoom       (:zoom local)

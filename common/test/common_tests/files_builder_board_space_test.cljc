@@ -341,3 +341,88 @@
     (t/is (not (mth/close? 2 (-> expected :svg-viewbox :x))) (pr-str (:svg-viewbox expected)))
     (t/is (grc/close-rect? (:svg-viewbox expected) (:svg-viewbox actual))
           (pr-str (:svg-viewbox expected) (:svg-viewbox actual)))))
+
+(defn- with-bool
+  "`data` with a bool in the rotated board, the union of two rects,
+  built on the page, and the board flipped on x with `:flipped`.
+  Returns `[data bool-id part-id]`."
+  [data & {:keys [flipped]}]
+  (let [board    (:board ids)
+        bool-id  (uuid/next)
+        part-id  (uuid/next)
+        other-id (uuid/next)
+        bool     (assoc (cts/setup-shape {:id bool-id :type :bool :bool-type :union :name "Bool"
+                                          :frame-id board :parent-id board
+                                          :x 200 :y 50 :width 30 :height 25})
+                        :shapes [part-id other-id])
+        part     (assoc (make-rect part-id board 200 50 20 20) :parent-id bool-id)
+        other    (assoc (make-rect other-id board 210 55 20 20) :parent-id bool-id)
+        flip     (fn [shape]
+                   (gsh/apply-transform shape (gmt/scale-matrix (gpt/point -1 1) (gsh/shape->center shape))))
+        data     (-> data
+                     (update-in [:pages-index page-id :objects] assoc bool-id bool part-id part other-id other)
+                     (update-in [:pages-index page-id :objects board :shapes] conj bool-id)
+                     (cond-> flipped (update-in [:pages-index page-id :objects board] flip)))
+        page     (cfbs/data->page-space data)
+        objects  (stored-objects page)
+        built    (path/update-bool-shape (get objects bool-id) objects)]
+    [(cfbs/data->board-space (assoc-in page [:pages-index page-id :objects bool-id] built))
+     bool-id
+     part-id]))
+
+(defn- board-space-resize
+  "`changes`, given the stored objects of board-space `data` as the drop
+  of a gesture gives them, after it resizes the parents of `id`."
+  [data id]
+  (-> (pcb/empty-changes nil page-id)
+      (pcb/with-objects (stored-objects data))
+      (pcb/with-board-space-objects)
+      (pcb/resize-parents [id])))
+
+(defn- content-close?
+  "True when path contents `a` and `b` hold the same segments, with
+  coordinates within 1e-3."
+  [a b]
+  (let [a (vec a)
+        b (vec b)]
+    (and (= (count a) (count b))
+         (every? true? (map (fn [sa sb]
+                              (and (= (:command sa) (:command sb))
+                                   (= (set (keys (:params sa))) (set (keys (:params sb))))
+                                   (every? (fn [[k v]] (mth/close? v (get-in sb [:params k]) 1e-3))
+                                           (:params sa))))
+                            a b)))))
+
+(t/deftest resizing-a-bool-in-a-flipped-board-builds-it-as-page-space-does
+  ;; Page space builds the bool from its parts on the page, where the
+  ;; flip turned them over: the path of a union built in the board runs
+  ;; the other way, and the points of the bool come in another order
+  (let [[data bool-id part-id] (with-bool (board-space-data) :flipped true)
+        changes  (board-space-resize data part-id)
+        after    (ch/process-changes data (:redo-changes changes))
+        expected (page-space-resize data bool-id part-id)
+        actual   (page-shape after bool-id)]
+    (t/is (content-close? (:content expected) (:content actual))
+          (pr-str (:content expected) (:content actual)))
+    (t/is (cfpv/geometry-close? :points (:points expected) (:points actual) 1000)
+          (pr-str (:points expected) (:points actual)))))
+
+(t/deftest resizing-a-bool-in-a-turned-board-whose-parts-stay-writes-nothing
+  ;; Board space builds the bool on the page and brings it back, which
+  ;; rounds its path to float32 twice: it keeps the path it stores when
+  ;; the new one parts from it by that alone
+  (let [[data _ part-id] (with-bool (board-space-data))]
+    (t/is (empty? (:redo-changes (board-space-resize data part-id))))))
+
+(t/deftest resizing-an-svg-group-over-stored-objects-moves-its-viewbox-as-page-space-does
+  ;; A builder given the stored objects, as the drop of a gesture
+  ;; commits them, does the same once it knows they are in board space
+  (let [[data group-id path-id] (with-svg-group (board-space-data))
+        changes  (-> (pcb/empty-changes nil page-id)
+                     (pcb/with-objects (stored-objects data))
+                     (pcb/with-board-space-objects)
+                     (pcb/resize-parents [path-id]))
+        after    (ch/process-changes data (:redo-changes changes))
+        expected (page-space-resize data group-id path-id)]
+    (t/is (grc/close-rect? (:svg-viewbox expected) (:svg-viewbox (page-shape after group-id)))
+          (pr-str (:svg-viewbox expected) (:svg-viewbox (page-shape after group-id))))))

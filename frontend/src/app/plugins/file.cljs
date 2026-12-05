@@ -182,7 +182,7 @@
     :validate
     (fn []
       (let [file      (u/locate-file id)
-            libraries (refs/select-libraries (:files @st/state) id)]
+            libraries (refs/select-libraries (dsh/lookup-libraries @st/state) id)]
         (try
           (->> (cfv/validate-file file libraries)
                (map (fn [{:keys [code hint shape-id page-id]}]

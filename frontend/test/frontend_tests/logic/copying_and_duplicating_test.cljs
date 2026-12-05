@@ -6,12 +6,15 @@
 
 (ns frontend-tests.logic.copying-and-duplicating-test
   (:require
+   [app.common.files.board-space :as cfbs]
+   [app.common.geom.shapes :as gsh]
    [app.common.test-helpers.components :as cthc]
    [app.common.test-helpers.compositions :as ctho]
    [app.common.test-helpers.files :as cthf]
    [app.common.test-helpers.ids-map :as cthi]
    [app.common.test-helpers.shapes :as cths]
    [app.common.types.component :as ctk]
+   [app.common.types.modifiers :as ctm]
    [app.common.types.shape.layout :as ctl]
    [app.common.uuid :as uuid]
    [app.main.data.workspace :as dw]
@@ -476,6 +479,62 @@
                        (str "Duplicated page contains an instance of the original main component (component-id: " component-id ")"))))))))
       done)))
 
+(defn- setup-board-space-file
+  "A board off the origin holding a rect and the main of a component
+   with a child, stored in board space."
+  []
+  (-> (cthf/sample-file :file1 :page-label :page-1)
+      (ctho/add-frame :board :x 100 :y 50 :width 400 :height 300)
+      (ctho/add-rect :rect-1 :x 130 :y 90 :width 50 :height 20 :parent-label :board)
+      (ctho/add-frame :main-1 :x 250 :y 150 :width 60 :height 40 :parent-label :board)
+      (ctho/add-rect :main-child-1 :x 260 :y 160 :width 20 :height 10 :parent-label :main-1)
+      (cthc/make-component :component-1 :main-1)
+      (update :data cfbs/data->board-space)))
+
+(defn- turn-board
+  "Turns the board of a board-space `file` `angle` degrees around its
+   centre. Its contents follow it as stored."
+  [file angle]
+  (let [page-id (cthf/current-page-id file)]
+    (update-in file [:data :pages-index page-id :objects (cthi/id :board)]
+               #(gsh/transform-shape % (ctm/rotation-modifiers % (gsh/shape->center %) angle)))))
+
+(defn- get-geometry
+  [objects label]
+  (-> (get objects (cthi/id label))
+      (select-keys [:x :y :width :height :rotation :selrect :points :transform :transform-inverse])))
+
+(defn- check-duplicated-geometry
+  "Duplicates the page of board-space `file` and checks that the copy
+   stores each shape with the geometry of the original."
+  [file done]
+  (let [page-id (cthf/current-page-id file)
+        store   (ths/setup-store file)
+        events  [(dwp/duplicate-page page-id)]]
+    (ths/run-store
+     store done events
+     (fn [new-state]
+       (let [data        (:data (ths/get-file-from-state new-state))
+             new-page-id (first (remove #(= page-id %) (:pages data)))
+             objects     (get-in data [:pages-index page-id :objects])
+             new-objects (get-in data [:pages-index new-page-id :objects])]
+         (t/is (= (get-geometry objects :board) (get-geometry new-objects :board)))
+         (t/is (= (get-geometry objects :rect-1) (get-geometry new-objects :rect-1))
+               "a shape in the board keeps its stored geometry")
+         (t/is (= (get-geometry objects :main-1) (get-geometry new-objects :main-1))
+               "the copy of a main in the board takes the main's stored geometry")
+         (t/is (= (get-geometry objects :main-child-1) (get-geometry new-objects :main-child-1))
+               "the children of that copy take the main's stored geometry"))))))
+
+(t/deftest duplicate-page-keeps-board-space-geometry
+  (t/async
+    done
+    (check-duplicated-geometry (setup-board-space-file) done)))
+
+(t/deftest duplicate-page-keeps-board-space-geometry-in-a-turned-board
+  (t/async
+    done
+    (check-duplicated-geometry (turn-board (setup-board-space-file) 30) done)))
 
 (defn- setup-swapped-copies-file
   "Creates a file with a component with two levels of nested copies inside. The component
