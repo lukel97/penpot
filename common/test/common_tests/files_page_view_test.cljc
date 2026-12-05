@@ -12,6 +12,7 @@
    [app.common.geom.matrix :as gmt]
    [app.common.geom.point :as gpt]
    [app.common.geom.shapes :as gsh]
+   [app.common.math :as mth]
    [app.common.transit :as tr]
    [app.common.types.file :as ctf]
    [app.common.types.path :as path]
@@ -208,6 +209,24 @@
     (t/is (cfpv/geometry-close? :transform a b 45000))
     (t/is (not (cfpv/geometry-close? :transform a (gmt/multiply c a) 45000)))
     (t/is (not (cfpv/geometry-close? :x 45000 45000.01 45000)))))
+
+(t/deftest contents-of-a-board-at-the-origin-read-twice
+  ;; A board at the origin of the page has the identity as its space.
+  ;; The world of its space is cached as such, and a second read of
+  ;; its contents gets it back from the cache.
+  (let [board   (uuid/next)
+        nested  (uuid/next)
+        rect    (uuid/next)
+        objects (cfbs/objects->page-space
+                 {uuid/zero {:id uuid/zero :type :frame :frame-id uuid/zero :parent-id uuid/zero
+                             :shapes [board]}
+                  board     (make-board board uuid/zero 0 0 400 300 0 [nested])
+                  nested    (make-board nested board 50 40 200 150 0 [rect])
+                  rect      (make-rect rect nested 10 20 30 40)})
+        view    (cfpv/page-objects (cfbs/objects->board-space objects))]
+    (t/is (page-close? (get objects nested) (get view nested)))
+    (t/is (page-close? (get objects rect) (get view rect)))
+    (t/is (mth/close-map? {:x 60 :y 60} (select-keys (get view rect) [:x :y])))))
 
 (t/deftest missing-labels-are-close-to-their-defaults
   (t/is (cfpv/geometry-close? :rotation nil 0 0))
