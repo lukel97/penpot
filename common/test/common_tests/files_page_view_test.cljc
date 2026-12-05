@@ -210,6 +210,17 @@
     (t/is (not (cfpv/geometry-close? :transform a (gmt/multiply c a) 45000)))
     (t/is (not (cfpv/geometry-close? :x 45000 45000.01 45000)))))
 
+(t/deftest plain-view-reads-every-shape-from-its-stored-objects
+  (let [stored (cfbs/objects->board-space (page-space-objects))
+        view   (cfpv/page-objects stored)
+        rect   (get view (:in-board ids))]
+    (t/is (cfpv/plain-view? view))
+    (t/is (not (cfpv/plain-view? stored)) "stored objects are no view")
+    (t/is (not (cfpv/plain-view? (assoc view (:in-board ids) (assoc rect :name "Other"))))
+          "a shape assoc'd on the view")
+    (t/is (not (cfpv/plain-view? (with-meta view {:some :meta})))
+          "metadata of its own")))
+
 (t/deftest contents-of-a-board-at-the-origin-read-twice
   ;; A board at the origin of the page has the identity as its space.
   ;; The world of its space is cached as such, and a second read of

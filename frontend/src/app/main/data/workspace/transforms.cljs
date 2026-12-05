@@ -9,6 +9,7 @@
   (:require
    [app.common.data :as d]
    [app.common.data.macros :as dm]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.changes-builder :as pcb]
    [app.common.files.helpers :as cfh]
    [app.common.geom.image-crop :as gic]
@@ -864,32 +865,29 @@
              zoom       (get-in state [:workspace-local :zoom] 1)
              focus      (:workspace-focus-selected state)
 
-             exclude-frames
+             ;; The tree as stored: the walks below read no geometry
+             stored-objects
+             (dsh/lookup-stored-page-objects state)
+
+             ;; A selected shape and what it holds can not be the target.
+             ;; Asked of the few frames under the pointer, instead of
+             ;; listing every frame inside the selection up front.
+             excluded?
+             (fn [id]
+               (or (contains? selected id)
+                   (some #(contains? selected %)
+                         (cfh/get-parent-ids stored-objects id))))
+
+             excluded-siblings
              (into #{}
-                   (comp (mapcat #(cfh/get-children-ids-with-self objects %))
-                         (filter (partial cfh/frame-shape? objects)))
+                   (comp (mapcat (partial cfh/get-siblings-ids stored-objects))
+                         (filter (partial ctl/any-layout-immediate-child-id? stored-objects)))
                    selected)
 
-             exclude-frames-siblings
-             (into exclude-frames
-                   (comp (mapcat (partial cfh/get-siblings-ids objects))
-                         (filter (partial ctl/any-layout-immediate-child-id? objects)))
-                   selected)
-
-             ;; Frame lookups per pointer move only test frames that can be a target
-             frames
-             (ctst/get-frames objects)
-
-             with-target-frames
-             (fn [excluded]
-               (vary-meta objects assoc ::ctst/index-frames
-                          (into [] (remove #(contains? excluded (:id %))) frames)))
-
-             target-objects
-             (with-target-frames exclude-frames)
-
-             target-objects-siblings
-             (with-target-frames exclude-frames-siblings)
+             excluded-with-siblings?
+             (fn [id]
+               (or (contains? excluded-siblings id)
+                   (excluded? id)))
 
              position (->> ms/mouse-position
                            (rx/map #(gpt/to-vec from-position %)))
@@ -912,11 +910,14 @@
            (let [parent-validation-cache
                  (ctn/parent-validation-cache objects shapes libraries)
 
+                 ;; Board-space drops write the moved shapes' spaces
+                 ;; only (`gbs/space-members`), not their subtrees
                  subtree-ids-by-id
-                 (into {}
-                       (map (fn [id]
-                              [id (cfh/get-children-ids-with-self objects id)]))
-                       ids)
+                 (when-not (cfbs/board-space-data? (dsh/lookup-file-data state))
+                   (into {}
+                         (map (fn [id]
+                                [id (cfh/get-children-ids-with-self objects id)]))
+                         ids))
 
                  selection-rect-cache
                  (volatile! nil)
@@ -935,8 +936,8 @@
                        (fn [[move-vector mod?]]
                          (let [position         (gpt/add from-position move-vector)
                                target-frame     (if mod?
-                                                  (ctst/top-nested-frame target-objects position)
-                                                  (ctst/top-nested-frame target-objects-siblings position))
+                                                  (ctst/top-nested-frame objects position excluded?)
+                                                  (ctst/top-nested-frame objects position excluded-with-siblings?))
                                [target-frame _] (ctn/find-valid-parent-and-frame-ids target-frame objects shapes false libraries parent-validation-cache)
                                flex-layout?     (ctl/flex-layout? objects target-frame)
                                grid-layout?     (ctl/grid-layout? objects target-frame)

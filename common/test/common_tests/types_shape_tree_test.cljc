@@ -6,7 +6,12 @@
 
 (ns common-tests.types-shape-tree-test
   (:require
+   [app.common.files.board-space :as cfbs]
+   [app.common.files.page-view :as cfpv]
+   [app.common.geom.matrix :as gmt]
    [app.common.geom.point :as gpt]
+   [app.common.geom.shapes :as gsh]
+   [app.common.types.shape :as cts]
    [app.common.types.shape-tree :as ctt]
    [app.common.uuid :as uuid]
    [clojure.test :as t]))
@@ -77,3 +82,94 @@
                                 {:objects {uuid/zero {:shapes [child]}}}
                                 uuid/zero uuid/zero nil false)]
       (t/is (= [child] (get-in result [:objects uuid/zero :shapes]))))))
+
+;; --- Frames by position
+
+(def ^:private board-ids
+  {:a (uuid/next) :b (uuid/next) :c (uuid/next) :d (uuid/next)
+   :e (uuid/next) :f (uuid/next)})
+
+(defn- make-board
+  [id parent-id x y w h angle show-content children]
+  (let [tf (gmt/rotate-matrix angle)]
+    (assoc (cts/setup-shape {:id id :type :frame :name "Board"
+                             :frame-id parent-id :parent-id parent-id
+                             :x x :y y :width w :height h :rotation angle
+                             :transform tf :transform-inverse (gmt/inverse tf)
+                             :show-content show-content})
+           :shapes children)))
+
+(defn- page-space-boards
+  "Boards made in the spaces of their parents, then converted to page
+  space: A holds a rotated B, which holds C; D overlaps A and holds E,
+  which spills out of D; F is a flipped board on the root."
+  []
+  (let [{:keys [a b c d e f]} board-ids
+        flipped (make-board f uuid/zero 700 50 120 90 0 false [])
+        center  (gsh/shape->center flipped)]
+    (cfbs/objects->page-space
+     {uuid/zero {:id uuid/zero :type :frame :frame-id uuid/zero :parent-id uuid/zero
+                 :shapes [a d f]}
+      a (make-board a uuid/zero 0 0 400 300 0 false [b])
+      b (make-board b a 50 40 200 150 30 false [c])
+      c (make-board c b 20 20 60 50 0 false [])
+      d (make-board d uuid/zero 300 200 250 200 10 true [e])
+      e (make-board e d 150 120 200 150 0 false [])
+      f (gsh/apply-transform flipped (gmt/scale-matrix (gpt/point -1 1) center))})))
+
+(def ^:private clipped-by-ancestor?
+  @#'ctt/clipped-by-ancestor?)
+
+(defn- frames-at-linear
+  "Ids of the frames that hold `position`, tested one by one."
+  [objects position]
+  (->> (ctt/get-frames objects)
+       (filter #(and (gsh/has-point? % position)
+                     (not (clipped-by-ancestor? objects % position))))
+       (map :id)
+       (set)))
+
+(def ^:private probe-points
+  ;; Off the round coordinates of the boards, so that float error at an
+  ;; edge does not decide a test
+  (for [x (range -30.37 900 17.3)
+        y (range -30.61 500 13.9)]
+    (gpt/point x y)))
+
+(t/deftest frames-by-position-match-a-linear-scan
+  (let [objects (page-space-boards)
+        view    (cfpv/page-objects (cfbs/objects->board-space objects))]
+    (doseq [position probe-points]
+      (let [expected (frames-at-linear objects position)]
+        (t/is (= expected (set (map :id (ctt/get-frames-by-position objects position))))
+              (str "page space at " position))
+        (t/is (= expected (set (map :id (ctt/get-frames-by-position view position))))
+              (str "page view at " position))
+        (t/is (= (ctt/top-nested-frame objects position)
+                 (ctt/top-nested-frame view position))
+              (str "top frame at " position))))))
+
+(t/deftest frames-by-position-follow-a-moved-board
+  (let [{:keys [a b c]} board-ids
+        objects  (page-space-boards)
+        view     (cfpv/page-objects (cfbs/objects->board-space objects))
+        inside-c (gsh/shape->center (get view c))
+        _        (t/is (= c (ctt/top-nested-frame view inside-c)))
+        moved    (gsh/apply-transform (get view a) (gmt/translate-matrix (gpt/point 0 1000)))
+        view'    (cfpv/page-objects (cfpv/stored-objects (assoc view a moved)))]
+    (t/testing "the old place of the board holds no frame"
+      (t/is (= uuid/zero (ctt/top-nested-frame view' inside-c))))
+    (t/testing "its contents moved with it"
+      (t/is (= c (ctt/top-nested-frame view' (gpt/add inside-c (gpt/point 0 1000)))))
+      (t/is (= #{a b c}
+               (set (map :id (ctt/get-frames-by-position
+                              view' (gpt/add inside-c (gpt/point 0 1000))))))))))
+
+(t/deftest top-nested-frame-takes-an-excluded-predicate
+  (let [{:keys [a b c]} board-ids
+        objects  (page-space-boards)
+        inside-c (gsh/shape->center (get objects c))]
+    (t/is (= c (ctt/top-nested-frame objects inside-c)))
+    (t/is (= b (ctt/top-nested-frame objects inside-c #{c})))
+    (t/is (= b (ctt/top-nested-frame objects inside-c #(= % c))))
+    (t/is (= a (ctt/top-nested-frame objects inside-c #(contains? #{b c} %))))))
