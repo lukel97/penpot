@@ -513,7 +513,7 @@ pub fn bool_from_shapes(
 
 pub fn update_bool_to_path(shape: &mut Shape, shapes: ShapesPoolRef) {
     let children_ids = shape.children_ids(true);
-    let space = shape.board_matrix;
+    let space = shape.board_matrix();
 
     let Type::Bool(bool_data) = &mut shape.shape_type else {
         return;

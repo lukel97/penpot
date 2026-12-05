@@ -29,7 +29,7 @@ pub fn space_change(from: Option<Matrix>, to: Option<Matrix>) -> Option<Matrix> 
 /// another space than their parent.
 pub fn path_in_space(shape: &Shape, shapes: ShapesPoolRef, space: Option<Matrix>) -> Path {
     let mut path = shape.to_path(shapes);
-    if let Some(matrix) = space_change(shape.board_matrix, space) {
+    if let Some(matrix) = space_change(shape.board_matrix(), space) {
         path.transform(&matrix);
     }
     path
@@ -253,7 +253,7 @@ impl ToPath for Shape {
     fn to_path(&self, shapes: ShapesPoolRef) -> Path {
         match &self.shape_type {
             Type::Frame(ref frame) => {
-                let space = self.board_matrix;
+                let space = self.board_matrix();
                 let mut result = Path::new(rect_segments(self, frame.corners));
                 for id in self.children_ids_iter(true) {
                     let Some(shape) = shapes.get(id) else {
@@ -265,7 +265,7 @@ impl ToPath for Shape {
             }
 
             Type::Group(_) => {
-                let space = self.board_matrix;
+                let space = self.board_matrix();
                 let mut result = Path::default();
                 for id in self.children_ids_iter(true) {
                     let Some(shape) = shapes.get(id) else {

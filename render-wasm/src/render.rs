@@ -180,7 +180,7 @@ impl NodeRenderState {
         let mut transform = element.transform;
         transform.post_translate(bounds.center());
         transform.pre_translate(-bounds.center());
-        if let Some(board_matrix) = &element.board_matrix {
+        if let Some(board_matrix) = &element.board_matrix() {
             transform.post_concat(board_matrix);
         }
 
