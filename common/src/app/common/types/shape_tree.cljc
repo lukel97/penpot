@@ -6,6 +6,7 @@
 
 (ns app.common.types.shape-tree
   (:require
+   #?(:cljs [app.common.files.page-view :as cfpv])
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.files.helpers :as cfh]
@@ -111,13 +112,19 @@
                       (fn [shapes]
                         (into [] (filter contains?) shapes)))))
 
+(defn- skip-frame?
+  "True when the `get-frames` options leave `frame` out."
+  [{:keys [skip-components? skip-copies?]} frame]
+  (or (and ^boolean skip-components?
+           ^boolean (ctk/instance-head? frame))
+      (and ^boolean skip-copies?
+           (and ^boolean (ctk/instance-head? frame)
+                (not ^boolean (ctk/main-instance? frame))))))
+
 (defn get-frames
   "Retrieves all frame objects as vector"
   ([objects] (get-frames objects nil))
-  ([objects {:keys [skip-components? skip-copies? ignore-index?]
-             :or {skip-components? false
-                  skip-copies? false
-                  ignore-index? false}}]
+  ([objects {:keys [ignore-index?] :or {ignore-index? false} :as options}]
    (let [frame-index
          (if (and (not ignore-index?) (-> objects meta ::index-frames))
            (-> objects meta ::index-frames)
@@ -128,11 +135,7 @@
              (->> (keys objects)
                   (sequence xform))))]
      (->> frame-index
-          (remove #(or (and ^boolean skip-components?
-                            ^boolean (ctk/instance-head? %))
-                       (and ^boolean skip-copies?
-                            (and ^boolean (ctk/instance-head? %)
-                                 (not ^boolean (ctk/main-instance? %))))))))))
+          (remove (partial skip-frame? options))))))
 
 (defn get-frames-ids
   "Retrieves all frame ids as vector"
@@ -313,10 +316,131 @@
    (when-let [frame (get-frame-by-position objects position options)]
      (dm/get-prop frame :id))))
 
+#?(:cljs
+   (def ^:private box-cache
+     "Frame shape => #js [x1 y1 x2 y2]: the box around its rect and its
+     points, in the space that holds its geometry."
+     (js/WeakMap.)))
+
+#?(:cljs
+   (def ^:private frame-index-cache
+     "Objects => #js [ids boxes]: the ids of the frames of the objects
+     and a Float64Array with the page-space box of each, four numbers a
+     frame."
+     (js/WeakMap.)))
+
+#?(:cljs
+   (defn- shape-box
+     "The box around the rect and the points of `shape`. It holds every
+     point `gsh/has-point?` can find in the shape. A shape without
+     geometry gets an empty box."
+     [shape]
+     (or (.get ^js box-cache shape)
+         (let [box    #js [##Inf ##Inf ##-Inf ##-Inf]
+               add    (fn [x y]
+                        (when (and ^boolean (mth/finite? x)
+                                   ^boolean (mth/finite? y))
+                          (aset box 0 (min (aget box 0) x))
+                          (aset box 1 (min (aget box 1) y))
+                          (aset box 2 (max (aget box 2) x))
+                          (aset box 3 (max (aget box 3) y))))
+               x      (dm/get-prop shape :x)
+               y      (dm/get-prop shape :y)
+               width  (dm/get-prop shape :width)
+               height (dm/get-prop shape :height)]
+           (when (and ^boolean (mth/finite? x)
+                      ^boolean (mth/finite? y)
+                      ^boolean (mth/finite? width)
+                      ^boolean (mth/finite? height))
+             (add x y)
+             (add (+ x width) (+ y height)))
+           (run! #(add (dm/get-prop % :x) (dm/get-prop % :y))
+                 (dm/get-prop shape :points))
+           (.set ^js box-cache shape box)
+           box))))
+
+#?(:cljs
+   (defn- push-page-box
+     "Pushes to `out` the box around `box` moved to page space by
+     `world`, a matrix or nil for the identity."
+     [^js out box world]
+     (let [x1 (aget box 0) y1 (aget box 1)
+           x2 (aget box 2) y2 (aget box 3)]
+       (if (nil? world)
+         (.push out x1 y1 x2 y2)
+         (let [a  (dm/get-prop world :a) b (dm/get-prop world :b)
+               c  (dm/get-prop world :c) d (dm/get-prop world :d)
+               e  (dm/get-prop world :e) f (dm/get-prop world :f)
+               ax (+ (* a x1) (* c y1) e) ay (+ (* b x1) (* d y1) f)
+               bx (+ (* a x2) (* c y1) e) by (+ (* b x2) (* d y1) f)
+               cx (+ (* a x2) (* c y2) e) cy (+ (* b x2) (* d y2) f)
+               dx (+ (* a x1) (* c y2) e) dy (+ (* b x1) (* d y2) f)]
+           (.push out
+                  (js/Math.min ax bx cx dx)
+                  (js/Math.min ay by cy dy)
+                  (js/Math.max ax bx cx dx)
+                  (js/Math.max ay by cy dy)))))))
+
+#?(:cljs
+   (defn- frame-index
+     "The frames of `objects` with their page-space boxes, cached by the
+     identity of `objects`. A page view boxes its stored frames with the
+     world matrices of their boards: the boxes of stored shapes stay
+     cached while their boards move, so no frame converts to page
+     space."
+     [objects]
+     (or (.get ^js frame-index-cache objects)
+         (let [view?  (cfpv/plain-view? objects)
+               frames (if view?
+                        (get-frames (cfpv/stored-objects objects))
+                        (get-frames objects))
+               ids    #js []
+               boxes  #js []]
+           (run! (fn [frame]
+                   (.push ids (dm/get-prop frame :id))
+                   (push-page-box boxes
+                                  (shape-box frame)
+                                  (when view?
+                                    (cfpv/frame-world objects (dm/get-prop frame :frame-id)))))
+                 frames)
+           (let [index #js [ids (js/Float64Array.from boxes)]]
+             (.set ^js frame-index-cache objects index)
+             index)))))
+
+#?(:cljs
+   (defn- frames-at
+     "The frames of `objects` whose page-space box holds `position`."
+     [objects position]
+     (let [index (frame-index objects)
+           ids   (aget index 0)
+           boxes (aget index 1)
+           size  (alength ids)
+           px    (dm/get-prop position :x)
+           py    (dm/get-prop position :y)]
+       (loop [i 0 result (transient [])]
+         (if (< i size)
+           (let [j (* i 4)]
+             (recur (inc i)
+                    (if (and (<= (aget boxes j) px)
+                             (<= (aget boxes (+ j 1)) py)
+                             (<= px (aget boxes (+ j 2)))
+                             (<= py (aget boxes (+ j 3))))
+                      (if-let [frame (get objects (aget ids i))]
+                        (conj! result frame)
+                        result)
+                      result)))
+           (persistent! result))))))
+
 (defn get-frames-by-position
+  "The frames of `objects` that hold `position`, top first. On the
+  frontend only the frames whose box holds the point are tested."
   ([objects position] (get-frames-by-position objects position nil))
   ([objects position options]
-   (->> (get-frames objects options)
+   (->> #?(:cljs (if (and (some? objects) (some? position))
+                   (sequence (remove (partial skip-frame? options))
+                             (frames-at objects position))
+                   [])
+           :clj (get-frames objects options))
         (filter #(and ^boolean (some? position)
                       ^boolean (gsh/has-point? % position)
                       ^boolean (not (clipped-by-ancestor? objects % position))))
@@ -325,7 +449,8 @@
 (defn top-nested-frame
   "Search for the top nested frame for positioning shapes when moving or creating.
   Looks for all the frames in a position and then goes in depth between the top-most and its
-  children to find the target."
+  children to find the target. `excluded` is a set of frame ids, or a
+  predicate on frame ids, that can not be the target."
   ([objects position]
    (top-nested-frame objects position nil))
 
@@ -333,13 +458,12 @@
    (top-nested-frame objects position excluded false))
 
   ([objects position excluded read-only?]
-   (assert (or (nil? excluded) (set? excluded)))
+   (assert (or (nil? excluded) (set? excluded) (fn? excluded)))
 
    (let [frames (cond->> (get-frames-by-position objects position)
                   (some? excluded)
                   (remove (fn [obj]
-                            (let [id (dm/get-prop obj :id)]
-                              (contains? excluded id))))
+                            (excluded (dm/get-prop obj :id))))
 
                   :always
                   (remove #(or ^boolean (true? (:hidden %))

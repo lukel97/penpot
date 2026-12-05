@@ -166,7 +166,9 @@
      ;; `stored`: the board-space objects (any map).
      ;; `overrides`: id => page-space shape, for shapes assoc'd on the view.
      ;; `extra`: how many override keys are not in `stored`.
-     ;; `worlds`: js/Map frame-id => world matrix, filled lazily.
+     ;; `worlds`: js/Map frame-id string => world matrix, filled
+     ;; lazily. Each shape holds its own instance of its frame id, so
+     ;; the key is the id's string.
      ;; `explicit-meta`: metadata set with `with-meta`, or ::none.
 
      Object
@@ -459,7 +461,7 @@
     nil
     (let [^PageObjects view view
           worlds (.-worlds view)
-          cached #?(:cljs (.get ^js worlds frame-id)
+          cached #?(:cljs (.get ^js worlds (str frame-id))
                     :clj (.get ^ConcurrentHashMap worlds frame-id))]
       (if (some? cached)
         ;; CLJS keywords are not interned: compare by name
@@ -476,13 +478,23 @@
                       (gbs/multiply (when-not (= parent frame-id)
                                       (view-world view parent (inc depth)))
                                     (gbs/space-matrix frame))))))]
-          #?(:cljs (.set ^js worlds frame-id (d/nilv result ::identity))
+          #?(:cljs (.set ^js worlds (str frame-id) (d/nilv result ::identity))
              :clj (.put ^ConcurrentHashMap worlds frame-id (d/nilv result ::identity)))
           result)))))
 
 (defn page-objects?
   [o]
   (instance? PageObjects o))
+
+(defn plain-view?
+  "True when `objects` is a view that reads every shape from its stored
+  objects: no shape was assoc'd on it and it has no metadata of its
+  own."
+  [objects]
+  (and (page-objects? objects)
+       (let [^PageObjects view objects]
+         (and (empty? (.-overrides view))
+              (= ::none (.-explicit-meta view))))))
 
 (defn page-objects
   "A lazy map over board-space `objects` whose shapes read with
