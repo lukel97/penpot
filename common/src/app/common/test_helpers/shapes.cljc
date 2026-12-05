@@ -6,6 +6,7 @@
 
 (ns app.common.test-helpers.shapes
   (:require
+   [app.common.buffer :as buf]
    [app.common.data :as d]
    [app.common.files.helpers :as cfh]
    [app.common.test-helpers.files :as thf]
@@ -14,6 +15,7 @@
    [app.common.types.container :as ctn]
    [app.common.types.library :as ctl]
    [app.common.types.pages-list :as ctpl]
+   [app.common.types.path.impl :as path.impl]
    [app.common.types.shape :as cts]
    [app.common.types.shape-tree :as ctst]
    [app.common.types.shape.interactions :as ctsi]
@@ -31,6 +33,24 @@
                  (assoc :type :rect))]
 
     (cts/setup-shape params)))
+
+(defn sample-raw-path-content
+  "Path content written slot by slot from `segments`, each `[type c1x
+  c1y c2x c2y x y]` with a type from 1 to 4 (move, line, curve, close
+  path). It writes every slot, those its type does not read too, as
+  render-wasm leaves numbers in the slots of a close path."
+  [segments]
+  (let [buffer (buf/allocate (* (count segments) path.impl/SEGMENT-U8-SIZE))]
+    (doseq [[index [type c1x c1y c2x c2y x y]] (map-indexed vector segments)]
+      (let [offset (* index path.impl/SEGMENT-U8-SIZE)]
+        (buf/write-short buffer offset type)
+        (buf/write-float buffer (+ offset 4) c1x)
+        (buf/write-float buffer (+ offset 8) c1y)
+        (buf/write-float buffer (+ offset 12) c2x)
+        (buf/write-float buffer (+ offset 16) c2y)
+        (buf/write-float buffer (+ offset 20) x)
+        (buf/write-float buffer (+ offset 24) y)))
+    (path.impl/from-bytes buffer)))
 
 (defn add-sample-shape
   [file label & {:keys [parent-label] :as params}]
