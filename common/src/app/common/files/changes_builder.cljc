@@ -59,6 +59,115 @@
     :undo-changes '()
     :origin origin}))
 
+;; --- Page-space replays, for the board-space check
+
+(def ^:dynamic *record-page-replay*
+  "When true, a builder that works in page space over board-space
+  objects marks the redo changes it writes with a page replay: a
+  function that takes a builder over plain page-space objects and makes
+  there the changes a page-space file would get for the same edit. The
+  board-space check (`app.common.files.page-shadow`) runs them on its
+  page-space copy of the objects. Off by default, and then the builder
+  does no extra work."
+  false)
+
+(defn get-page-replay
+  "The page replay of the edit that wrote `change`, or nil."
+  [change]
+  (::page-replay (meta change)))
+
+(defn get-page-undo
+  "The page replay of the edit whose undo wrote `change`, or nil: undoing
+  the edit undoes on a page-space file what its replay did there."
+  [change]
+  (::page-undo (meta change)))
+
+(defn get-page-replays-after
+  "The page replays of the edits that wrote nothing right after
+  `change`, in order."
+  [change]
+  (::page-replays-after (meta change)))
+
+(defn get-page-replays-before
+  "The page replays of the edits that wrote nothing before the first
+  change of `changes`, in order, each one a map `{:page-id :replay}`.
+  Only the builder carries them, so a commit takes them from it."
+  [changes]
+  (::page-replays-before (meta changes)))
+
+(defn- get-replay-anchor
+  "Index of the last redo change of page `page-id` that a replay can
+  run after, or nil. `:reg-objects` changes are left out: a commit
+  merges them into new changes at its end."
+  [redo-changes page-id]
+  (loop [index (dec (count redo-changes))]
+    (when (>= index 0)
+      (let [change (nth redo-changes index)]
+        (if (and (= page-id (:page-id change))
+                 (nil? (:component-id change))
+                 (not= :reg-objects (:type change)))
+          index
+          (recur (dec index)))))))
+
+(defn- mark-page-replay
+  "`redo-changes` with the changes from index `start` on marked with
+  `replay`, which stands for the replays they carried."
+  [redo-changes start replay]
+  (reduce (fn [redo-changes index]
+            (update redo-changes index vary-meta
+                    (fn [mdata]
+                      (-> mdata
+                          (assoc ::page-replay replay)
+                          (dissoc ::page-replays-after)))))
+          redo-changes
+          (range start (count redo-changes))))
+
+(defn- mark-page-undo
+  "`undo-changes` with its first `n` changes, the ones the edit of
+  `replay` wrote (a builder adds undo changes at the front), marked with
+  `replay`."
+  [undo-changes n replay]
+  (if (pos? n)
+    (apply list (concat (map #(vary-meta % assoc ::page-undo replay)
+                             (take n undo-changes))
+                        (drop n undo-changes)))
+    undo-changes))
+
+(defn with-page-replay
+  "Marks the edit that took the builder `before` to `changes` with the
+  page replay `replay` (see `*record-page-replay*`): the redo changes it
+  wrote share the replay, which runs once in their place, and its undo
+  changes undo what the replay did. With no `before`, the edit made all
+  of `changes`, and its replay stands for every replay they carry.
+
+  An edit that wrote nothing keeps its replay too, as a page-space file
+  may get changes for it: it runs right after the change before it (see
+  `get-page-replays-after`), or before all others when there is none
+  (see `get-page-replays-before`)."
+  ([changes replay]
+   (let [redo-changes (:redo-changes changes)
+         undo-changes (:undo-changes changes)]
+     (-> changes
+         (assoc :redo-changes (mark-page-replay redo-changes 0 replay))
+         (assoc :undo-changes (mark-page-undo undo-changes (count undo-changes) replay))
+         (vary-meta assoc ::page-replays-before
+                    (when (empty? redo-changes)
+                      [{:page-id (::page-id (meta changes)) :replay replay}])))))
+  ([changes before replay]
+   (let [redo-changes (:redo-changes changes)
+         start        (count (:redo-changes before))
+         added-undo   (- (count (:undo-changes changes)) (count (:undo-changes before)))
+         page-id      (::page-id (meta changes))]
+     (if (< start (count redo-changes))
+       (-> changes
+           (assoc :redo-changes (mark-page-replay redo-changes start replay))
+           (update :undo-changes mark-page-undo added-undo replay))
+       (if-let [index (get-replay-anchor redo-changes page-id)]
+         (update changes :redo-changes update index
+                 vary-meta update ::page-replays-after (fnil conj []) replay)
+         (vary-meta changes update ::page-replays-before (fnil conj [])
+                    {:page-id page-id :replay replay}))))))
+
 (defn set-save-undo?
   [changes save-undo?]
   (assoc changes :save-undo? save-undo?))
@@ -503,19 +612,20 @@
   ([changes obj]
    (add-object changes obj nil))
 
-  ([changes obj {:keys [index ignore-touched] :or {index ::undefined ignore-touched false}}]
+  ([changes obj {:keys [index ignore-touched] :or {index ::undefined ignore-touched false} :as options}]
    (assert-page-id! changes)
    (assert-objects! changes)
-   (let [objects (lookup-objects changes)
-         obj     (cond-> (cts/check-shape obj)
-                   (not= index ::undefined)
-                   (assoc ::index index)
+   (let [objects  (lookup-objects changes)
+         page-obj obj
+         obj      (cond-> (cts/check-shape obj)
+                    (not= index ::undefined)
+                    (assoc ::index index)
 
-                   ;; Shapes come with page-space geometry
-                   (page-view? changes)
-                   (as-> $ (cfpv/to-stored objects $)))
+                    ;; Shapes come with page-space geometry
+                    (page-view? changes)
+                    (as-> $ (cfpv/to-stored objects $)))
 
-         parent  (get objects (:parent-id obj))
+         parent   (get objects (:parent-id obj))
 
          add-change
          {:type           :add-obj
@@ -545,6 +655,13 @@
           (and (ctk/in-component-copy? parent) (not ignore-touched))
            (update :undo-changes conj restore-touched-change))
          (update :undo-changes conj del-change)
+         ;; A page-space file gets the shape as given. `changes` is the
+         ;; builder before this call, so its size is the index of
+         ;; `add-change`.
+         (cond->
+          (and *record-page-replay* (page-view? changes))
+           (with-page-replay changes
+             (fn [builder] (add-object builder page-obj options))))
          (apply-changes-local)))))
 
 (defn add-objects
@@ -695,7 +812,11 @@
 
 ;; --- Page-space updates over board-space objects
 
-(def ^:private geometry-attrs
+(declare update-shapes)
+
+(def geometry-attrs
+  "The attrs that hold the geometry of a shape, stored in the space of
+  its board in a board-space file."
   [:x :y :width :height :selrect :points :transform :transform-inverse :rotation
    :flip-x :flip-y :content :position-data :svg-viewbox])
 
@@ -899,6 +1020,18 @@
     (as-> changes $
       (reduce update-shape $ updates)
       (reduce compensate-board $ updates)
+      ;; A page-space file runs `update-fn` on its own shapes and writes
+      ;; what changed. With `move-frame-contents` it would move nothing
+      ;; else, so those changes carry no replay.
+      (cond-> $
+        (and *record-page-replay* (not move-frame-contents))
+        (with-page-replay changes
+          (fn [builder]
+            (update-shapes builder ids update-fn
+                           {:attrs            attrs
+                            :ignore-geometry? ignore-geometry?
+                            :ignore-touched   ignore-touched
+                            :with-objects?    with-objects?}))))
       (apply-changes-local $))))
 
 (defn update-shapes
@@ -1089,6 +1222,11 @@
       (add-resize-parents-changes (::page-id (meta changes))
                                   (lookup-stored-objects changes)
                                   ids)
+      ;; A page-space file resizes them in page space
+      (cond->
+       (and *record-page-replay* (page-view? changes))
+        (with-page-replay changes
+          (fn [builder] (resize-parents builder ids))))
       (apply-changes-local)))
 
 ;; Library changes

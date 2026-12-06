@@ -6,6 +6,7 @@
 
 (ns app.util.debug
   (:require
+   [app.common.files.changes-builder :as pcb]
    [app.main.store :as st]
    [app.util.storage :as storage]
    [okulary.core :as l]))
@@ -108,7 +109,12 @@
     :wasm-gl-context-init-error
 
     ;; Event times
-    :events-times})
+    :events-times
+
+    ;; Keep a page-space copy of the current page of a board-space file,
+    ;; replay each local commit on it and log where it differs from the
+    ;; page view (see `app.main.data.board-space-check`)
+    :board-space-check})
 
 (defn- load-state
   []
@@ -124,7 +130,8 @@
 (defn handle-change
   []
   (set! st/*debug-events* (contains? @state :events))
-  (set! st/*debug-events-time* (contains? @state :events-times)))
+  (set! st/*debug-events-time* (contains? @state :events-times))
+  (set! pcb/*record-page-replay* (contains? @state :board-space-check)))
 
 (when *assert*
   (handle-change)

@@ -6,6 +6,7 @@
 
 - Preserve redo and undo order when compacting: merge `:reg-objects` per container and place registrations after changes that resize children. Never compact across commit boundaries; the backend can reject individual commits by `commit-id`. Client save ordering is in `mem:frontend/workspace-persistence`.
 - Do not send a deleted component's entire object map for a metadata-only edit. Scope shape edits to `:component-id` using the builder's container context. Omitted `:objects` preserves stored shapes; explicit nil clears them. Reserve `:objects? true` for repairs that intentionally move or clear the whole map.
+- While `pcb/*record-page-replay*` is on (frontend debug option `:board-space-check`), a builder working in page space over board-space objects puts a page replay in the metadata of the redo changes of `update-shapes`, `add-object` and `resize-parents`: a function that makes the same edit on page-space objects (`app.common.files.page-shadow`). Code that rewrites change vectors must keep each change's metadata (`assoc`, not a new map), or the check loses the replay and resyncs.
 - For fixture edits and validation controls see `mem:common/testing`.
 
 ## Application and schema validation

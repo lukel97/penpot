@@ -9,12 +9,14 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.files.changes :as cpc]
+   [app.common.files.changes-builder :as pcb]
    [app.common.files.changes-merge :as mch]
    [app.common.logging :as log]
    [app.common.time :as ct]
    [app.common.types.shape :as cts]
    [app.common.types.shape-tree :as ctst]
    [app.common.uuid :as uuid]
+   [app.main.data.board-space-check :as dbsc]
    [app.main.data.event :as ev]
    [app.main.data.helpers :as dsh]
    [app.main.data.persistence.commits :as pcm]
@@ -169,7 +171,8 @@
   "Create a commit event instance"
   [{:keys [commit-id redo-changes undo-changes origin save-undo? features
            file-id file-revn file-vern undo-group tags stack-undo? source ignore-wasm?
-           selected-before translation? skip-component-sync? undo-index]}]
+           selected-before translation? skip-component-sync? undo-index
+           page-replays-before]}]
 
   (assert (cpc/check-changes redo-changes)
           "expect valid vector of changes for redo-changes")
@@ -208,7 +211,10 @@
                    :translation? translation?
                    :skip-component-sync? skip-component-sync?
                    ;; Undo history index an undo or redo commit moved away from
-                   :undo-index undo-index}]
+                   :undo-index undo-index
+                   ;; Debug option `:board-space-check`: the page replays of
+                   ;; the edits that wrote nothing before the first change
+                   :page-replays-before page-replays-before}]
 
     (ptk/reify ::commit
       cljs.core/IDeref
@@ -220,6 +226,11 @@
                         (not-empty (pcm/pending-commits (:persistence state) file-id)))]
           (rx/concat
            (rx/of (apply-changes-localy commit pending))
+           ;; Debug option `:board-space-check`: compares what the commit
+           ;; made of `state`, the state before it
+           (if ^boolean pcb/*record-page-replay*
+             (rx/of (dbsc/check-commit commit pending state))
+             (rx/empty))
            (if pending
              (rx/concat
               (->> (rx/from (reverse pending))
@@ -370,5 +381,7 @@
                          (assoc :selected-before selected)
                          (assoc :translation? translation?)
                          (assoc :skip-component-sync? skip-component-sync?)
+                         (cond-> ^boolean pcb/*record-page-replay*
+                           (assoc :page-replays-before (pcb/get-page-replays-before params)))
                          (commit)))))
           (rx/empty))))))

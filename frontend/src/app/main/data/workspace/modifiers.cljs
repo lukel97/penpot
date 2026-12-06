@@ -10,6 +10,7 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.files.board-space :as cfbs]
+   [app.common.files.changes-builder :as pcb]
    [app.common.files.helpers :as cfh]
    [app.common.geom.board-space :as gbs]
    [app.common.geom.matrix :as gmt]
@@ -18,6 +19,7 @@
    [app.common.geom.rect :as grc]
    [app.common.geom.shapes :as gsh]
    [app.common.logging :as log]
+   [app.common.logic.shapes :as cls]
    [app.common.math :as mth]
    [app.common.render-wasm.api.select :as wselect]
    [app.common.types.component :as ctk]
@@ -853,6 +855,63 @@
           (recur pending modif-tree)))
       modif-tree)))
 
+(defn- get-resize-ids
+  "The ids of a translation whose parents need a resize: those that do
+  not move with their parent."
+  [objects ids transforms]
+  (into []
+        (remove (fn [id]
+                  (let [parent-id (dm/get-in objects [id :parent-id])]
+                    (and (contains? ids parent-id)
+                         (= (get transforms id)
+                            (get transforms parent-id))))))
+        ids))
+
+(defn- page-space-replay
+  "The page replay of a gesture dropped on board-space data, for the
+  board-space check (see `pcb/*record-page-replay*`): the commit of
+  `apply-wasm-modifiers` on page-space objects, from the page-space
+  `transforms` render-wasm gave. A move of each root goes to its whole
+  subtree there, where board space writes the shapes that share the
+  root's space only, and the rotation of a board turns the labels of
+  its contents, which board space leaves alone. `modif-tree` comes
+  before propagation."
+  [modif-tree geometry-entries transforms translation? options]
+  (fn [changes]
+    (let [objects
+          (pcb/get-objects changes)
+
+          modif-tree
+          (propagate-structure-modifiers modif-tree objects false)
+
+          transforms
+          (if translation?
+            (reduce (fn [result [id _]]
+                      (let [transform (get transforms id)]
+                        (reduce #(assoc %1 %2 transform)
+                                result
+                                (cfh/get-children-ids-with-self objects id))))
+                    {}
+                    geometry-entries)
+            transforms)
+
+          transform-shape
+          (cached-transform transforms)
+
+          ids
+          (into (set (keys modif-tree)) xf:without-uuid-zero (keys transforms))
+
+          update-shape
+          (fn [shape]
+            (-> shape
+                (transform-shape)
+                (ctm/apply-structure-modifiers (dm/get-in modif-tree [(dm/get-prop shape :id) :modifiers]))))]
+
+      (-> changes
+          (cls/generate-update-shapes ids update-shape objects
+                                      (assoc options :ignore-tree (calculate-ignore-tree-wasm transforms objects)))
+          (pcb/resize-parents (if translation? (get-resize-ids objects ids transforms) ids))))))
+
 #_:clj-kondo/ignore
 (defn apply-wasm-modifiers
   [modif-tree & {:keys [ignore-constraints ignore-snap-pixel snap-ignore-axis undo-transation?
@@ -976,6 +1035,11 @@
                     ;; way we don't have to check all the attributes
                     (assoc :attrs transform-attrs))
 
+                ;; For the board-space check, which propagates it with
+                ;; page-space rules
+                unpropagated-tree
+                modif-tree
+
                 modif-tree
                 (propagate-structure-modifiers modif-tree (dsh/lookup-page-objects state) board-space?)
 
@@ -985,14 +1049,13 @@
                 options
                 (cond-> options
                   translation?
-                  (assoc :resize-ids
-                         (into []
-                               (remove (fn [id]
-                                         (let [parent-id (dm/get-in objects [id :parent-id])]
-                                           (and (contains? ids parent-id)
-                                                (= (get transforms id)
-                                                   (get transforms parent-id))))))
-                               ids)))
+                  (assoc :resize-ids (get-resize-ids objects ids transforms))
+
+                  ;; Debug option `:board-space-check`
+                  (and ^boolean pcb/*record-page-replay* board-space?)
+                  (assoc :page-replay
+                         (page-space-replay unpropagated-tree geometry-entries page-transforms
+                                            translation? options)))
 
                 update-shape
                 (fn [shape]

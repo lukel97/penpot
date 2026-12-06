@@ -186,6 +186,29 @@ debug.debug_all();
 debug.debug_none();
 ```
 
+## Board-space check
+
+Files with the <code class="language-clojure">fdata/board-space</code> feature store the geometry of
+each shape relative to its board. To check that such a file stays equal
+to its page-space form, type:
+
+```js
+debug.toggle_debug("board-space-check");
+```
+
+The workspace then keeps a page-space copy of the current page, replays
+each local commit on it and logs to the console every shape attribute
+where the copy and the board-space data differ. A script reads the
+counters with:
+
+```js
+debug.board_space_check(); // {checks, resyncs, mismatches}
+```
+
+Undo and redo are compared too. Changes from other users are not: they
+count as resyncs, and the copy is built again from the next commit.
+While the option is off, the check does no work.
+
 ## Translations (I18N)
 
 ### How it works

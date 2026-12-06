@@ -212,7 +212,7 @@
     {:as props
      :keys [reg-objects? save-undo? stack-undo? attrs ignore-tree page-id
             ignore-touched undo-group with-objects? changed-sub-attr changed-item-index translation?
-            skip-grid-reassignment? skip-component-sync? resize-ids stored-geometry]
+            skip-grid-reassignment? skip-component-sync? resize-ids stored-geometry page-replay]
      :or {reg-objects? false
           save-undo? true
           stack-undo? false
@@ -281,7 +281,11 @@
               (rx/empty))
 
             (if (seq (:redo-changes changes))
-              (let [changes (cond-> changes reg-objects? (pcb/resize-parents (or resize-ids ids)))]
+              (let [changes (cond-> changes
+                              reg-objects? (pcb/resize-parents (or resize-ids ids))
+                              ;; Only for the board-space check: the
+                              ;; same edit for a page-space file
+                              (some? page-replay) (pcb/with-page-replay page-replay))]
                 (rx/of (dch/commit-changes changes)))
               (rx/empty))
 

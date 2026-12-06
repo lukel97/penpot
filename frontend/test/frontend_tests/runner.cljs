@@ -77,6 +77,7 @@
    [frontend-tests.fonts-test]
    [frontend-tests.helpers-shapes-test]
    [frontend-tests.helpers.async-test]
+   [frontend-tests.logic.board-space-check-test]
    [frontend-tests.logic.board-space-move-test]
    [frontend-tests.logic.bool-move-test]
    [frontend-tests.logic.comp-remove-swap-slots-test]
@@ -347,6 +348,7 @@
    'frontend-tests.fonts-test
    'frontend-tests.helpers-shapes-test
    'frontend-tests.helpers.async-test
+   'frontend-tests.logic.board-space-check-test
    'frontend-tests.logic.board-space-move-test
    'frontend-tests.logic.bool-move-test
    'frontend-tests.logic.comp-remove-swap-slots-test

@@ -27,6 +27,7 @@
    [app.common.types.container :as ctn]
    [app.common.types.file :as ctf]
    [app.common.uuid :as uuid]
+   [app.main.data.board-space-check :as dbsc]
    [app.main.data.changes :as dwc]
    [app.main.data.common :as dcm]
    [app.main.data.dashboard.shortcuts]
@@ -92,6 +93,9 @@
     :events-times
     (set! st/*debug-events-time* true)
 
+    :board-space-check
+    (set! pcb/*record-page-replay* true)
+
     nil)
   (js* "app.main.reinit()"))
 
@@ -105,8 +109,18 @@
     :events-times
     (set! st/*debug-events-time* false)
 
+    :board-space-check
+    (set! pcb/*record-page-replay* false)
+
     nil)
   (js* "app.main.reinit()"))
+
+(defn ^:export board-space-check
+  "Counters of the board-space check (debug option `:board-space-check`):
+  `checks`, the commits compared; `resyncs`, the commits it could not
+  replay and skipped; `mismatches`, the values found different."
+  []
+  (clj->js (dbsc/get-counters @st/state)))
 
 (defn ^:export toggle-debug
   [name]
