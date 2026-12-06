@@ -59,10 +59,12 @@
       (ctho/add-rect :rect2 :x 100 :y 60 :width 20 :height 20 :parent-label :group1)
       (update :data cfbs/data->board-space)))
 
-(defn- enable-pixel-grid
+(defn- disable-pixel-grid
+  "The test store starts with pixel snapping on, as the default layout
+  has it."
   []
   (fn [state]
-    (update state :workspace-layout conj :snap-pixel-grid)))
+    (update state :workspace-layout disj :snap-pixel-grid)))
 
 (t/deftest moving-a-board-writes-the-board-only
   (t/async
@@ -73,13 +75,32 @@
           rect       (cths/get-shape file :rect1)
           modif-tree (dwm/create-modif-tree [(:id board)]
                                             (ctm/move-modifiers (gpt/point 5 3)))
-          events     [(enable-pixel-grid)
-                      (dwm/apply-wasm-modifiers modif-tree)]]
+          events     [(dwm/apply-wasm-modifiers modif-tree)]]
       (ths/run-store
        store done events
        (fn [new-state]
          (let [file' (ths/get-file-from-state new-state)]
            (t/is (= [[:parent]] @captured-kinds) "render-wasm snaps the board only")
+           (t/is (mth/close? 15 (:x (cths/get-shape file' :board))))
+           (t/is (identical? rect (cths/get-shape file' :rect1))
+                 "the board's contents keep their stored geometry")))))))
+
+(t/deftest moving-a-board-without-pixel-snapping-writes-the-board-only
+  (t/async
+    done
+    (let [file       (board-space-file)
+          store      (ths/setup-store file)
+          board      (cths/get-shape file :board)
+          rect       (cths/get-shape file :rect1)
+          modif-tree (dwm/create-modif-tree [(:id board)]
+                                            (ctm/move-modifiers (gpt/point 5 3)))
+          events     [(disable-pixel-grid)
+                      (dwm/apply-wasm-modifiers modif-tree)]]
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [file' (ths/get-file-from-state new-state)]
+           (t/is (= [] @captured-kinds) "nothing snaps in render-wasm")
            (t/is (mth/close? 15 (:x (cths/get-shape file' :board))))
            (t/is (identical? rect (cths/get-shape file' :rect1))
                  "the board's contents keep their stored geometry")))))))
@@ -102,6 +123,29 @@
                rect'  (cths/get-shape file' :rect2)]
            (t/is (mth/close? (+ 5 (:x group)) (:x group')))
            (t/is (mth/close? (+ 3 (:y rect)) (:y rect')))))))))
+
+(t/deftest moving-a-group-in-a-board-without-pixel-snapping-writes-its-members
+  (t/async
+    done
+    (let [file       (board-space-file)
+          store      (ths/setup-store file)
+          group      (cths/get-shape file :group1)
+          rect       (cths/get-shape file :rect2)
+          other      (cths/get-shape file :rect1)
+          modif-tree (dwm/create-modif-tree [(:id group)]
+                                            (ctm/move-modifiers (gpt/point 5 3)))
+          events     [(disable-pixel-grid)
+                      (dwm/apply-wasm-modifiers modif-tree)]]
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [file'  (ths/get-file-from-state new-state)
+               group' (cths/get-shape file' :group1)
+               rect'  (cths/get-shape file' :rect2)]
+           (t/is (mth/close? (+ 5 (:x group)) (:x group')))
+           (t/is (mth/close? (+ 3 (:y rect)) (:y rect')))
+           (t/is (identical? other (cths/get-shape file' :rect1))
+                 "shapes outside the group keep their stored geometry")))))))
 
 (t/deftest rotating-a-board-keeps-the-labels-of-its-contents
   ;; The contents follow the board in its own space: their stored

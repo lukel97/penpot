@@ -143,6 +143,13 @@
   (let [rect (make-rect (uuid/next) uuid/zero 5 6 10 10)]
     (t/is (identical? rect (gbs/shape->page {} rect)))))
 
+(t/deftest a-board-in-its-own-frame-is-on-the-page
+  ;; Broken data: the board names itself as its frame.
+  (let [board-id (uuid/next)
+        board    (make-board board-id board-id 100 100 200 100 30)]
+    (t/is (nil? (gbs/get-shape-world-matrix {board-id board} board)))
+    (t/is (identical? board (gbs/shape->page {board-id board} board)))))
+
 (t/deftest frame-id-that-is-not-a-board-gives-page-space
   (let [group-id (uuid/next)
         group    (cts/setup-shape {:id group-id :type :group :name "Group"

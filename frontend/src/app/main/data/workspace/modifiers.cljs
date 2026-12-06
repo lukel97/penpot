@@ -837,7 +837,8 @@
 
 (defn propagate-structure-modifiers
   "Gives the children of each shape in `modif-tree` its child structure
-  modifiers, down the tree, for `objects` in page space."
+  modifiers, down the tree. It reads only the tree and the board types
+  of `objects`, so they may be in either space."
   [modif-tree objects board-space?]
   (loop [pending    (into [] (keys modif-tree))
          modif-tree modif-tree]

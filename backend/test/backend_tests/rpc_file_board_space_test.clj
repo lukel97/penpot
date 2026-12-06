@@ -17,6 +17,7 @@
    [app.common.types.shape :as cts]
    [app.common.uuid :as uuid]
    [app.config :as cf]
+   [app.db :as db]
    [app.rpc :as-alias rpc]
    [app.rpc.commands.files :as files]
    [app.storage.tmp :as tmp]
@@ -200,6 +201,23 @@
     (update-file ctx 1 [{:type :mod-obj :page-id page-id :id rect-id
                          :operations [{:type :set :attr :name :val "Renamed"}]}])
     (t/is (not (cfbs/board-space-data? (get-data ctx page-features))))))
+
+(t/deftest a-client-asking-for-board-space-creates-a-page-space-file
+  ;; A client declares the feature to get board-space data. Whether a
+  ;; file is stored in board space is for its team to say.
+  (let [profile (th/create-profile* 1)
+        out     (th/command! {::th/type :create-file
+                              ::rpc/profile-id (:id profile)
+                              :project-id (:default-project-id profile)
+                              :name "foobar"
+                              :is-shared false
+                              :features board-features})
+        file-id (-> out :result :id)
+        team    (th/db-get :team {:id (:default-team-id profile)})]
+    (t/is (nil? (:error out)))
+    (t/is (not (contains? (-> out :result :features) cfbs/feature)))
+    (t/is (not (contains? (db/decode-pgarray (:features team) #{}) cfbs/feature)))
+    (t/is (not (cfbs/board-space-data? (stored-data {:file-id file-id}))))))
 
 (t/deftest files-with-the-feature-are-stored-in-board-space
   (let [{:keys [page-id rect-id] :as ctx} (create-file :features board-features)

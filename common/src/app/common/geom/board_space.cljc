@@ -162,11 +162,14 @@
      (world frame-id 0))))
 
 (defn get-shape-world-matrix
-  "World matrix of the space `shape` is stored in."
+  "World matrix of the space `shape` is stored in. A broken board that
+  names itself as its frame is stored on the page."
   ([objects shape]
-   (get-frame-world-matrix objects (dm/get-prop shape :frame-id) nil))
+   (get-shape-world-matrix objects shape nil))
   ([objects shape cache]
-   (get-frame-world-matrix objects (dm/get-prop shape :frame-id) cache)))
+   (let [frame-id (dm/get-prop shape :frame-id)]
+     (when-not (= frame-id (dm/get-prop shape :id))
+       (get-frame-world-matrix objects frame-id cache)))))
 
 ;; --- Labels
 

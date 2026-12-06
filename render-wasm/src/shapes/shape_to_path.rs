@@ -1,5 +1,5 @@
 use super::{Corners, Path, Segment, Shape, Type};
-use crate::math;
+use crate::math::{self, Matrix};
 
 use crate::shapes::text_paths::TextPaths;
 use crate::state::ShapesPoolRef;
@@ -8,6 +8,31 @@ const BEZIER_CIRCLE_C: f32 = 0.551_915_05;
 
 pub trait ToPath {
     fn to_path(&self, shapes: ShapesPoolRef) -> Path;
+}
+
+/// The matrix that takes geometry stored in the space whose world matrix
+/// is `from` to the space whose world matrix is `to`, where `None` is the
+/// page. `None` when the two spaces are the same.
+pub fn space_change(from: Option<Matrix>, to: Option<Matrix>) -> Option<Matrix> {
+    if from == to {
+        return None;
+    }
+    let mut matrix = from.unwrap_or_default();
+    if let Some(to) = to {
+        matrix.post_concat(&to.invert()?);
+    }
+    Some(matrix).filter(|matrix| !matrix.is_identity())
+}
+
+/// The path of `shape` in the space whose world matrix is `space`. The
+/// children of a board, and shapes moved by a modifier, are stored in
+/// another space than their parent.
+pub fn path_in_space(shape: &Shape, shapes: ShapesPoolRef, space: Option<Matrix>) -> Path {
+    let mut path = shape.to_path(shapes);
+    if let Some(matrix) = space_change(shape.board_matrix(), space) {
+        path.transform(&matrix);
+    }
+    path
 }
 
 enum CornerType {
@@ -228,23 +253,25 @@ impl ToPath for Shape {
     fn to_path(&self, shapes: ShapesPoolRef) -> Path {
         match &self.shape_type {
             Type::Frame(ref frame) => {
+                let space = self.board_matrix();
                 let mut result = Path::new(rect_segments(self, frame.corners));
                 for id in self.children_ids_iter(true) {
                     let Some(shape) = shapes.get(id) else {
                         continue;
                     };
-                    result = join_paths(result, shape.to_path(shapes));
+                    result = join_paths(result, path_in_space(shape, shapes, space));
                 }
                 result
             }
 
             Type::Group(_) => {
+                let space = self.board_matrix();
                 let mut result = Path::default();
                 for id in self.children_ids_iter(true) {
                     let Some(shape) = shapes.get(id) else {
                         continue;
                     };
-                    result = join_paths(result, shape.to_path(shapes));
+                    result = join_paths(result, path_in_space(shape, shapes, space));
                 }
                 // Force closure of the group path
                 let is_even_odd = result.is_even_odd();

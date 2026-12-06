@@ -11,6 +11,7 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.exceptions :as ex]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.focus :as cpf]
    [app.common.files.helpers :as cfh]
    [app.common.fonts :as cfnt]
@@ -351,13 +352,14 @@
 
 (defn- build-reload-payload
   "Builds renderer reload payload from current application state.
-   Avoids keeping heavyweight object snapshots in memory."
+   Avoids keeping heavyweight object snapshots in memory. The renderer
+   gets the objects as stored, as the viewport gives them."
   []
   (let [state      @st/state
         file-id    (:current-file-id state)
         page-id    (:current-page-id state)
         page       (dsh/lookup-page state file-id page-id)
-        objects    (dsh/lookup-page-objects state file-id page-id)
+        objects    (dsh/lookup-stored-page-objects state file-id page-id)
         focus      (:workspace-focus-selected state)
         local      (:workspace-local state)
         zoom       (:zoom local)
@@ -366,6 +368,7 @@
         background (get page :background clr/canvas)]
     {:canvas canvas
      :base-objects (cpf/focus-objects objects focus)
+     :board-space? (cfbs/board-space-data? (dsh/lookup-file-data state file-id))
      :zoom zoom
      :vbox vbox
      :background background}))
@@ -2528,7 +2531,8 @@
            background-opacity
            on-render
            on-shapes-ready
-           force-sync]
+           force-sync
+           board-space?]
     :or {fonts []
          image-resources []
          background-opacity 1
@@ -2568,7 +2572,8 @@
                                 :background-opacity background-opacity
                                 :on-render on-render
                                 :on-shapes-ready on-shapes-ready
-                                :force-sync force-sync)
+                                :force-sync force-sync
+                                :board-space? board-space?)
            (sync-rulers-to-wasm! (rulers-state/from-store @st/state))
            (request-render "reload-renderer")
            (ug/dispatch! (ug/event "penpot:wasm:reload-complete"))

@@ -20,12 +20,13 @@ pub(super) fn draw_stroke_on_rect(
     corners: &Option<Corners>,
     paint: &skia::Paint,
     scale: f32,
+    snap_offset: Point,
     shadow: Option<&ImageFilter>,
     blur: Option<&ImageFilter>,
     miter: Option<[f32; 4]>,
     antialias: bool,
 ) {
-    let stroke_rect = stroke.aligned_rect(rect, scale);
+    let stroke_rect = stroke.aligned_rect(rect, scale, snap_offset);
     let mut paint = paint.clone();
 
     // Apply both blur and shadow filters if present, composing them if necessary.
@@ -548,11 +549,12 @@ pub(super) fn draw_stroke_on_circle(
     rect: &Rect,
     paint: &skia::Paint,
     scale: f32,
+    snap_offset: Point,
     shadow: Option<&ImageFilter>,
     blur: Option<&ImageFilter>,
     antialias: bool,
 ) {
-    let stroke_rect = stroke.aligned_rect(rect, scale);
+    let stroke_rect = stroke.aligned_rect(rect, scale, snap_offset);
     let mut paint = paint.clone();
 
     // Apply both blur and shadow filters if present, composing them if necessary.
@@ -847,6 +849,7 @@ fn draw_image_stroke_in_container(
     let size = image.dimensions();
     let canvas = render_state.surfaces.canvas_and_mark_dirty(surface_id);
     let container = &shape.selrect;
+    let snap_offset = shape.pixel_snap_offset();
     let path_transform = shape.to_path_transform();
     let svg_attrs = shape.svg_attrs.as_ref();
 
@@ -863,7 +866,7 @@ fn draw_image_stroke_in_container(
 
     // Draw the stroke based on the shape type, we are using this stroke as
     // a "selector" of the area of the image we want to show.
-    let outer_rect = stroke.aligned_rect(container, scale);
+    let outer_rect = stroke.aligned_rect(container, scale, snap_offset);
 
     match &shape.shape_type {
         shape_type @ (Type::Rect(_) | Type::Frame(_)) => {
@@ -875,6 +878,7 @@ fn draw_image_stroke_in_container(
                 &shape_type.corners(),
                 &paint,
                 scale,
+                snap_offset,
                 None,
                 None,
                 Stroke::per_side_profile(shape.visible_strokes()),
@@ -884,7 +888,15 @@ fn draw_image_stroke_in_container(
         Type::Circle => {
             let paint = stroke.to_paint(&outer_rect, svg_attrs, antialias);
             draw_stroke_on_circle(
-                canvas, stroke, container, &paint, scale, None, None, antialias,
+                canvas,
+                stroke,
+                container,
+                &paint,
+                scale,
+                snap_offset,
+                None,
+                None,
+                antialias,
             );
         }
 
@@ -1195,6 +1207,7 @@ fn render_merged(
                 &shape_type.corners(),
                 &paint,
                 scale,
+                shape.pixel_snap_offset(),
                 None,
                 blur_filter.as_ref(),
                 Stroke::per_side_profile(shape.visible_strokes()),
@@ -1210,6 +1223,7 @@ fn render_merged(
                 &selrect,
                 &paint,
                 scale,
+                shape.pixel_snap_offset(),
                 None,
                 blur_filter.as_ref(),
                 antialias,
@@ -1357,6 +1371,7 @@ fn render_single_internal(
                     &shape_type.corners(),
                     &paint,
                     scale,
+                    shape.pixel_snap_offset(),
                     shadow,
                     blur.as_ref(),
                     Stroke::per_side_profile(shape.visible_strokes()),
@@ -1371,6 +1386,7 @@ fn render_single_internal(
                     &selrect,
                     &paint,
                     scale,
+                    shape.pixel_snap_offset(),
                     shadow,
                     blur.as_ref(),
                     antialias,

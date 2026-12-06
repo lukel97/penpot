@@ -9,6 +9,7 @@
    [app.common.data :as d]
    [app.common.data.macros :as dm]
    [app.common.files.changes-builder :as pcb]
+   [app.common.files.helpers :as cfh]
    [app.common.geom.matrix :as gmt]
    [app.common.geom.point :as gpt]
    [app.common.geom.shapes :as gsh]
@@ -306,6 +307,32 @@
 
 ;; Move comment threads that are inside a frame when that frame is moved"
 
+(defn- moved-thread-positions
+  "The `threads` (with their `:position` and `:frame-id`) pinned inside
+  frames that move, each with its new position. A thread follows its
+  frame when `ids` lists the frame, or else its nearest listed ancestor:
+  a move of board-space data lists the moved shapes, not the boards that
+  follow them. `transforms` and `object-modifiers` are keyed by id."
+  [objects threads ids transforms object-modifiers]
+  (let [ids      (set ids)
+        mover-id (fn [frame-id]
+                   (when (= :frame (dm/get-in objects [frame-id :type]))
+                     (d/seek #(contains? ids %)
+                             (cons frame-id (cfh/get-parent-ids objects frame-id)))))]
+    (into []
+          (keep (fn [thread]
+                  (let [frame-id (:frame-id thread)]
+                    (when-let [mover-id (mover-id frame-id)]
+                      (let [matrix   (frame-pin-transform
+                                      (get objects frame-id)
+                                      (dm/get-in object-modifiers [mover-id :modifiers])
+                                      (get transforms mover-id))
+                            position (cond-> (:position thread)
+                                       (some? matrix)
+                                       (gpt/transform matrix))]
+                        [thread position])))))
+          threads)))
+
 (defn- move-frame-comment-threads
   [ids transforms]
   (assert (sm/check-coll-of-uuid ids))
@@ -313,38 +340,17 @@
   (ptk/reify ::move-frame-comment-threads
     ptk/WatchEvent
     (watch [_ state _]
-      (let [page       (dsh/lookup-page state)
-            objects    (get page :objects)
-
-            is-frame?  (fn [id] (= :frame (get-in objects [id :type])))
-            frame-ids? (into #{} (filter is-frame?) ids)
-
-            threads-position-map
-            (get page :comment-thread-positions)
-
-            object-modifiers (:workspace-modifiers state)
-
-            build-move-event
-            (fn [comment-thread]
-              (let [frame-id  (:frame-id comment-thread)
-                    frame     (get objects frame-id)
-                    modifiers (get-in object-modifiers [frame-id :modifiers])
-                    transform (get transforms frame-id)
-
-                    matrix    (frame-pin-transform frame modifiers transform)
-
-                    position  (get-in threads-position-map [(:id comment-thread) :position])
-                    position' (cond-> position
-                                (some? matrix)
-                                (gpt/transform matrix))]
-                (update-comment-thread-position comment-thread [(:x position') (:y position')] frame-id)))]
-
-        (->> (:comment-threads state)
-             (vals)
-             (map #(assoc % :position (get-in threads-position-map [(:id %) :position])))
-             (map #(assoc % :frame-id (get-in threads-position-map [(:id %) :frame-id])))
-             (filter (comp frame-ids? :frame-id))
-             (map build-move-event)
+      (let [page      (dsh/lookup-page state)
+            positions (get page :comment-thread-positions)
+            threads   (->> (:comment-threads state)
+                           (vals)
+                           (map #(assoc % :position (get-in positions [(:id %) :position])))
+                           (map #(assoc % :frame-id (get-in positions [(:id %) :frame-id]))))]
+        (->> (moved-thread-positions (get page :objects) threads ids transforms
+                                     (:workspace-modifiers state))
+             (map (fn [[thread position]]
+                    (update-comment-thread-position thread [(:x position) (:y position)]
+                                                    (:frame-id thread))))
              (rx/from))))))
 
 (defmethod ptk/resolve ::move-frame-comment-threads

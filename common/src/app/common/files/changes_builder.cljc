@@ -228,20 +228,6 @@
                ::page-view page-view?
                ::applied-changes-count 0)))
 
-(defn with-stored-objects
-  "Sets board-space `objects` the builder works on as they are stored:
-  update functions see and return shapes in the space of their boards,
-  and nothing is converted."
-  [changes objects]
-  (let [fdata (ctf/make-file-data (uuid/next) uuid/zero)
-        fdata (-> (assoc-in fdata [:pages-index uuid/zero :objects]
-                            (cfpv/stored-objects objects))
-                  (assoc-in [:options :board-space] true))]
-    (vary-meta changes assoc
-               ::file-data fdata
-               ::page-view false
-               ::applied-changes-count 0)))
-
 (defn with-file-data
   "Sets the file data the builder works on. With board-space data the
   builder works in page space, as `with-objects` does with a page view."

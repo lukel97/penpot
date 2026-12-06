@@ -1,6 +1,6 @@
 use super::Matrix;
 use crate::render::{RenderState, SurfaceId};
-use crate::shapes::{BoolType, Path, Segment, Shape, StructureEntry, ToPath, Type};
+use crate::shapes::{path_in_space, BoolType, Path, Segment, Shape, StructureEntry, ToPath, Type};
 use crate::state::ShapesPoolRef;
 use crate::uuid::Uuid;
 use bezier_rs::{Bezier, BezierHandles, ProjectionOptions, TValue};
@@ -490,11 +490,22 @@ fn bool_fold(bool_type: BoolType, paths: &[Path]) -> Path {
     current_path
 }
 
-pub fn bool_from_shapes(bool_type: BoolType, children_ids: &[Uuid], shapes: ShapesPoolRef) -> Path {
+/// The boolean of the shapes `children_ids`, in the space whose world
+/// matrix is `space` (`None` for the page).
+pub fn bool_from_shapes(
+    bool_type: BoolType,
+    children_ids: &[Uuid],
+    shapes: ShapesPoolRef,
+    space: Option<Matrix>,
+) -> Path {
     let paths: Vec<Path> = children_ids
         .iter()
         .rev()
-        .filter_map(|id| shapes.get(id).map(|child| child.to_path(shapes)))
+        .filter_map(|id| {
+            shapes
+                .get(id)
+                .map(|child| path_in_space(child, shapes, space))
+        })
         .collect();
 
     bool_fold(bool_type, &paths)
@@ -502,12 +513,13 @@ pub fn bool_from_shapes(bool_type: BoolType, children_ids: &[Uuid], shapes: Shap
 
 pub fn update_bool_to_path(shape: &mut Shape, shapes: ShapesPoolRef) {
     let children_ids = shape.children_ids(true);
+    let space = shape.board_matrix();
 
     let Type::Bool(bool_data) = &mut shape.shape_type else {
         return;
     };
 
-    bool_data.path = bool_from_shapes(bool_data.bool_type, &children_ids, shapes);
+    bool_data.path = bool_from_shapes(bool_data.bool_type, &children_ids, shapes, space);
 }
 
 // Debug utility for boolean shapes

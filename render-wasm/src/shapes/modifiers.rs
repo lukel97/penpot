@@ -134,7 +134,8 @@ fn calculate_bool_bounds(
     let mut subtree = shapes.subtree(&shape.id);
     subtree.set_modifiers(modifiers.clone());
 
-    let path = bools::bool_from_shapes(bool_data.bool_type, &children_ids, &subtree);
+    // `bounds` holds page values, so build the path on the page.
+    let path = bools::bool_from_shapes(bool_data.bool_type, &children_ids, &subtree, None);
     let result = path.bounds();
 
     Some(result)

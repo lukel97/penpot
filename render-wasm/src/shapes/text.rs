@@ -42,7 +42,8 @@ pub fn modifier_changes_text_layout(base: &Shape, modifier: &Matrix) -> bool {
     let Type::Text(text_content) = &base.shape_type else {
         return false;
     };
-    let before = oriented_container_bounds(base);
+    // The modifier is in page space, so measure the box on the page.
+    let before = base.bounds();
     let after = before.transform(modifier);
     match text_content.grow_type() {
         GrowType::AutoWidth => {
@@ -54,27 +55,6 @@ pub fn modifier_changes_text_layout(base: &Shape, modifier: &Matrix) -> bool {
             !crate::math::is_close_to(before.width(), after.width())
         }
     }
-}
-
-fn oriented_container_bounds(shape: &Shape) -> Bounds {
-    let selrect = shape.selrect();
-    let mut bounds = Bounds::new(
-        Point::new(selrect.x(), selrect.y()),
-        Point::new(selrect.x() + selrect.width(), selrect.y()),
-        Point::new(
-            selrect.x() + selrect.width(),
-            selrect.y() + selrect.height(),
-        ),
-        Point::new(selrect.x(), selrect.y() + selrect.height()),
-    );
-    if !shape.transform.is_identity() {
-        let mut matrix = shape.transform;
-        let center = shape.center();
-        matrix.post_translate(center);
-        matrix.pre_translate(-center);
-        bounds.transform_mut(&matrix);
-    }
-    bounds
 }
 
 #[repr(u8)]
@@ -1637,14 +1617,10 @@ impl TextContent {
     #[allow(dead_code)]
     pub fn intersect_position_in_shape(&self, shape: &Shape, x_pos: f32, y_pos: f32) -> bool {
         let rect = shape.selrect;
-        let mut matrix = Matrix::new_identity();
-        let center = shape.center();
-        let Some(inv_transform) = &shape.transform.invert() else {
+        // The point is on the page: take it to the space of the selrect.
+        let Some(matrix) = shape.centered_transform().invert() else {
             return false;
         };
-        matrix.pre_translate(center);
-        matrix.pre_concat(inv_transform);
-        matrix.pre_translate(-center);
 
         let result = matrix.map_point((x_pos, y_pos));
 
@@ -1656,14 +1632,10 @@ impl TextContent {
 
     pub fn intersect_position_in_text(&self, shape: &Shape, x_pos: f32, y_pos: f32) -> bool {
         let rect = self.content_rect(&shape.selrect, shape.vertical_align);
-        let mut matrix = Matrix::new_identity();
-        let center = shape.center();
-        let Some(inv_transform) = &shape.transform.invert() else {
+        // The point is on the page: take it to the space of the selrect.
+        let Some(matrix) = shape.centered_transform().invert() else {
             return false;
         };
-        matrix.pre_translate(center);
-        matrix.pre_concat(inv_transform);
-        matrix.pre_translate(-center);
 
         let result = matrix.map_point((x_pos, y_pos));
 
@@ -3634,5 +3606,18 @@ pub(crate) mod tests {
 
         assert!(modifier_changes_text_layout(&fill, &wider));
         assert!(!modifier_changes_text_layout(&fix, &wider));
+    }
+
+    #[test]
+    fn a_text_in_a_board_is_hit_where_its_glyphs_land_on_the_page() {
+        let mut resources = RenderResources::try_new_headless().expect("headless resources");
+        let _guard = TestRenderResourcesGuard::install(&mut resources);
+        let mut shape = laid_out_text_shape(GrowType::Fixed, vec![]);
+        shape.set_board_matrix(Some(Matrix::translate((100.0, 50.0))));
+        let Type::Text(content) = &shape.shape_type else {
+            unreachable!()
+        };
+        assert!(content.intersect_position_in_text(&shape, 103.0, 55.0));
+        assert!(!content.intersect_position_in_text(&shape, 3.0, 5.0));
     }
 }

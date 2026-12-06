@@ -114,6 +114,21 @@
     (t/is (mth/close? 10 (-> result (get rect-id) :selrect :x) 1e-9))
     (t/is (mth/close? 20 (-> result (get rect-id) :selrect :y) 1e-9))))
 
+(t/deftest a-board-in-its-own-frame-comes-back-where-it-was
+  (let [board-id (uuid/next)
+        rect-id  (uuid/next)
+        board    (-> (make-board board-id uuid/zero 100 100 400 300 30 [rect-id])
+                     (assoc :frame-id board-id))
+        objects  (array-map
+                  uuid/zero {:id uuid/zero :type :frame :frame-id uuid/zero
+                             :parent-id uuid/zero :shapes [board-id]}
+                  board-id  board
+                  rect-id   (make-rect rect-id board-id 110 120 30 40))
+        result   (cfbs/objects->page-space (cfbs/objects->board-space objects))]
+    (t/is (identical? board (get result board-id)))
+    (t/is (mth/close? 110 (-> result (get rect-id) :selrect :x) 1e-9))
+    (t/is (mth/close? 120 (-> result (get rect-id) :selrect :y) 1e-9))))
+
 (defn- make-data
   [objects]
   (binding [ffeat/*current* #{"components/v2"}]

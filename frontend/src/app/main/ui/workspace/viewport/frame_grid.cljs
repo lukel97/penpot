@@ -220,9 +220,11 @@
 
 (defn get-grid-frame-tree
   "The frames of `objects` that show a grid, in order, each one as
-  `{:id :top-id :below}`: `:top-id` is the outermost board that holds
-  it, nil when none does, and `:below` lists the ids of its parents
-  under that board. Only the structure of `objects` decides it."
+  `{:id :top-id :below :above}`: `:top-id` is the outermost board that
+  holds it, nil when none does, `:below` lists the ids of its parents
+  under that board and `:above` the parents of the board, such as the
+  groups that hold it, the root left out. Only the structure of
+  `objects` decides it."
   [objects]
   (into []
         (map (fn [id]
@@ -231,7 +233,13 @@
                  {:id     id
                   :top-id top-id
                   :below  (when (some? top-id)
-                            (into [] (take-while #(not= top-id %)) parents))})))
+                            (into [] (take-while #(not= top-id %)) parents))
+                  :above  (when (some? top-id)
+                            (into []
+                                  (comp (drop-while #(not= top-id %))
+                                        (drop 1)
+                                        (remove #(= uuid/zero %)))
+                                  parents))})))
         (get-grid-frame-ids objects)))
 
 (def ^:private grid-frame-tree
@@ -315,21 +323,22 @@
 
 (defn- add-grid-frame
   "`groups`, by board id, with `grid-frame` added to the group of the
-  board `top-id`, in its `space`; with no `top-id`, to the group in page
-  space."
-  [groups top-id space grid-frame]
+  board `top-id`, in its `space`, under the parents `above`; with no
+  `top-id`, to the group in page space."
+  [groups top-id space above grid-frame]
   (if (contains? groups top-id)
     (update-in groups [top-id :frames] conj grid-frame)
     (assoc groups top-id {:key    (if (some? top-id) (dm/str "grids-" top-id) "grids")
                           :id     top-id
+                          :above  above
                           :x      (if (some? space) (dm/get-prop space :e) 0)
                           :y      (if (some? space) (dm/get-prop space :f) 0)
                           :frames [grid-frame]})))
 
 (defn get-grid-groups
   "The grid frames of `tree` (see `get-grid-frame-tree`) as groups that
-  each render in one space: `{:key :id :x :y :frames}`, each frame as
-  `get-grid-frame` gives it.
+  each render in one space: `{:key :id :above :x :y :frames}`, each
+  frame as `get-grid-frame` gives it.
 
   In a board-space file the frames inside a board on the root whose
   space is a translation go in the group of that board, `:id`, in the
@@ -344,7 +353,7 @@
                  (get-local-tops stored tree)
                  {})
         result (reduce
-                (fn [result {:keys [id top-id below]}]
+                (fn [result {:keys [id top-id below above]}]
                   (if-let [{:keys [shape space]} (get tops top-id)]
                     (let [deps   (get-local-deps stored shape below id)
                           cached (get cache id)
@@ -352,10 +361,10 @@
                                    (get cached :grid)
                                    (get-local-grid-frame stored shape below id))]
                       (-> result
-                          (update :groups add-grid-frame top-id space grid)
+                          (update :groups add-grid-frame top-id space above grid)
                           (update :cache assoc id {:deps deps :grid grid})))
                     (if-let [grid (get-grid-frame stored objects id)]
-                      (update result :groups add-grid-frame nil nil grid)
+                      (update result :groups add-grid-frame nil nil nil grid)
                       result)))
                 {:groups (d/ordered-map) :cache {}}
                 tree)]
@@ -368,6 +377,15 @@
   (and (some? transforming)
        (or (contains? transforming (:id frame))
            (some #(contains? transforming %) parents))))
+
+(defn- group-hidden?
+  "True when the grids of the group of a board hide while `transforming`
+  moves: the board `id` or one of the parents `above` it moves."
+  [transforming {:keys [id above]}]
+  (and (some? id)
+       (some? transforming)
+       (or (contains? transforming id)
+           (some #(contains? transforming %) above))))
 
 (mf/defc frame-grid*
   {::mf/wrap [mf/memo]}
@@ -386,12 +404,12 @@
                       :clip-path (when clip-rulers "url(#clip-frame-grid)")}
      (when clip-rulers
        [:> rulers/rulers-clip-path* {:id "clip-frame-grid" :vbox vbox :zoom zoom}])
-     (for [{:keys [key id x y frames]} groups]
+     (for [{:keys [key id x y frames] :as group} groups]
        ;; The group of a board moves and hides with the board. Opacity,
        ;; not inherited, hides it without restyling what it holds.
        [:g {:key key
             :transform (when (some? id) (dm/fmt "translate(%, %)" x y))
-            :opacity (when (and (some? id) (contains? transforming id)) 0)}
+            :opacity (when (group-hidden? transforming group) 0)}
         (for [{:keys [frame parents clip]} frames]
           (when (and (not (ctst/rotated-frame? frame))
                      (or (empty? focus) (contains? focus (:id frame))))

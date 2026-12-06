@@ -8,6 +8,7 @@
   (:require
    [app.binfile.common :as bfc]
    [app.common.features :as cfeat]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.migrations :as fmg]
    [app.common.schema :as sm]
    [app.common.time :as ct]
@@ -99,10 +100,13 @@
 
         ;; We also include all no migration features declared by
         ;; client; that enables the ability to enable a runtime
-        ;; feature on frontend and make it permanent on file
+        ;; feature on frontend and make it permanent on file. A
+        ;; client declares fdata/board-space to get board-space data,
+        ;; not to store the file in board space: the team decides that
         features (-> (:features params #{})
                      (set/intersection cfeat/no-migration-features)
                      (set/difference cfeat/frontend-only-features)
+                     (disj cfbs/feature)
                      (set/union features))
 
         params   (-> params

@@ -101,8 +101,28 @@
   (let [objects (:objects (cthf/current-page (nested-grid-file)))]
     (t/is (= [{:id     (cthi/id :grid)
                :top-id (cthi/id :board)
-               :below  [(cthi/id :nested)]}]
+               :below  [(cthi/id :nested)]
+               :above  []}]
              (frame-grid/get-grid-frame-tree objects)))))
+
+(t/deftest the-grids-of-a-board-hide-when-a-group-above-it-moves
+  (cthi/reset-idmap!)
+  (let [stored  (-> (cthf/sample-file :file1)
+                    (ctho/add-group :group :x 100 :y 50 :width 200 :height 100)
+                    (ctho/add-frame :board :x 100 :y 50 :width 200 :height 100
+                                    :parent-label :group)
+                    (ctho/add-frame :grid :x 130 :y 70 :width 50 :height 50
+                                    :parent-label :board :grids square-grid)
+                    (board-space-objects))
+        group   (-> (get-grid-groups stored nil) :groups first)
+        hidden? (fn [transforming]
+                  (boolean (#'frame-grid/group-hidden? transforming group)))]
+    (t/is (= (cthi/id :board) (:id group)))
+    (t/is (= [(cthi/id :group)] (:above group)))
+    (t/is (hidden? #{(cthi/id :group)}))
+    (t/is (hidden? #{(cthi/id :board)}))
+    (t/is (not (hidden? #{(cthi/id :grid)})))
+    (t/is (not (hidden? nil)))))
 
 (t/deftest grid-frames-in-a-board-render-in-its-space
   (cthi/reset-idmap!)

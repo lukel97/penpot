@@ -1,6 +1,6 @@
 use crate::math::is_close_to;
 use crate::shapes::fills::{Fill, SolidColor};
-use skia_safe::{self as skia, Rect};
+use skia_safe::{self as skia, Point, Rect};
 
 use super::Corners;
 use super::StrokeLineCap;
@@ -335,13 +335,16 @@ impl Stroke {
         }
     }
 
-    pub fn aligned_rect(&self, rect: &Rect, scale: f32) -> Rect {
+    /// The rect the stroke draws on. A centred stroke an odd number of
+    /// pixels wide moves onto half pixels, read after adding `offset`
+    /// (see `Shape::pixel_snap_offset`).
+    pub fn aligned_rect(&self, rect: &Rect, scale: f32, offset: Point) -> Rect {
         let stroke_rect = self.outer_rect(rect);
         if self.kind != StrokeKind::Center {
             return stroke_rect;
         }
 
-        align_rect_to_half_pixel(&stroke_rect, self.width, scale)
+        align_rect_to_half_pixel(&stroke_rect, self.width, scale, offset)
     }
 
     pub fn outer_corners(&self, corners: &Corners) -> Corners {
@@ -597,7 +600,7 @@ impl Stroke {
     }
 }
 
-fn align_rect_to_half_pixel(rect: &Rect, stroke_width: f32, scale: f32) -> Rect {
+fn align_rect_to_half_pixel(rect: &Rect, stroke_width: f32, scale: f32, offset: Point) -> Rect {
     if scale <= 0.0 {
         return *rect;
     }
@@ -612,8 +615,8 @@ fn align_rect_to_half_pixel(rect: &Rect, stroke_width: f32, scale: f32) -> Rect 
         return *rect;
     }
 
-    let left_px = rect.left * scale;
-    let top_px = rect.top * scale;
+    let left_px = (rect.left + offset.x) * scale;
+    let top_px = (rect.top + offset.y) * scale;
     let target_frac = 0.5;
     let dx_px = target_frac - (left_px - left_px.floor());
     let dy_px = target_frac - (top_px - top_px.floor());
@@ -828,6 +831,18 @@ mod tests {
 
     fn solid_center(width: f32) -> Stroke {
         Stroke::new_center_stroke(width, StrokeStyle::Solid, None, None, None, None)
+    }
+
+    #[test]
+    fn a_centred_stroke_snaps_to_half_pixels_after_the_offset() {
+        let stroke = solid_center(1.0);
+        let rect = Rect::from_xywh(10.0, 20.0, 30.0, 40.0);
+        let on_page = stroke.aligned_rect(&rect, 1.0, Point::new(0.0, 0.0));
+        assert_eq!((on_page.left, on_page.top), (10.5, 20.5));
+        // Stored a quarter pixel before where it lands: it lands on the
+        // same half pixel.
+        let stored = stroke.aligned_rect(&rect, 1.0, Point::new(0.25, 0.25));
+        assert_eq!((stored.left, stored.top), (10.25, 20.25));
     }
 
     #[test]

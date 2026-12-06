@@ -197,8 +197,9 @@ debug.toggle_debug("board-space-check");
 ```
 
 The workspace then keeps a page-space copy of the current page, replays
-each local commit on it and logs to the console every shape attribute
-where the copy and the board-space data differ. A script reads the
+each local commit on it and counts every shape attribute where the copy
+and the board-space data differ. It logs the first 50 of each commit to
+the console, and the number left out after them. A script reads the
 counters with:
 
 ```js

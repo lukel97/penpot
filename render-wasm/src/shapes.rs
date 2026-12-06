@@ -936,6 +936,16 @@ impl Shape {
         bounds
     }
 
+    /// The selrect corners under the shape transform, in the space the
+    /// shape is stored in: `bounds` without the board matrix.
+    pub fn local_bounds(&self) -> Bounds {
+        let mut bounds = self.calculate_bounds(false);
+        if !self.transform.is_identity() {
+            bounds.transform_mut(&self.local_centered_transform());
+        }
+        bounds
+    }
+
     pub fn bounds(&self) -> Bounds {
         let stamp = self.board.resolve().1;
         match self.bounds.get() {
@@ -959,6 +969,33 @@ impl Shape {
             None => self.selrect,
             Some(matrix) => matrix.map_rect(self.selrect).0,
         }
+    }
+
+    /// The selrect as a page-space file stores it: the selrect's size
+    /// about the page position of its centre. Without a board matrix it
+    /// is the selrect. Under a rotated board it differs from
+    /// [`Self::world_selrect`], which is a bounding box.
+    pub fn page_selrect(&self) -> math::Rect {
+        let Some(matrix) = self.board_matrix() else {
+            return self.selrect;
+        };
+        let center = matrix.map_point(self.selrect.center());
+        let half_width = self.selrect.width() / 2.0;
+        let half_height = self.selrect.height() / 2.0;
+        math::Rect::from_ltrb(
+            center.x - half_width,
+            center.y - half_height,
+            center.x + half_width,
+            center.y + half_height,
+        )
+    }
+
+    /// What takes stored coordinates to the ones pixel snapping reads: a
+    /// page-space file snaps page coordinates, so a shape in a board's
+    /// space adds the offset from its selrect to [`Self::page_selrect`].
+    pub fn pixel_snap_offset(&self) -> Point {
+        let page = self.page_selrect();
+        Point::new(page.left - self.selrect.left, page.top - self.selrect.top)
     }
 
     pub fn get_text_content(&self) -> &TextContent {
@@ -1299,7 +1336,7 @@ impl Shape {
     /// drop shadows: those belong to the shape, not to an ancestor's shadow mask.
     pub fn silhouette_rect(&self) -> math::Rect {
         let mut bounds = self.expand_own_bounds(self.own_layer_base_bounds(), false);
-        if !self.transform.is_identity() {
+        if self.has_world_transform() {
             bounds.transform_mut(&self.centered_transform());
         }
         bounds.to_rect()
@@ -1612,6 +1649,16 @@ impl Shape {
         matrix
     }
 
+    /// `get_matrix` followed by the board matrix: it takes the shape box
+    /// to the page.
+    pub fn get_page_matrix(&self) -> Matrix {
+        let mut matrix = self.get_matrix();
+        if let Some(board_matrix) = &self.board_matrix() {
+            matrix.post_concat(board_matrix);
+        }
+        matrix
+    }
+
     #[allow(dead_code)]
     pub fn get_concatenated_matrix(&self, shapes: ShapesPoolRef) -> Matrix {
         let mut matrix = Matrix::new_identity();
@@ -1892,7 +1939,7 @@ impl Shape {
         let mut center = self.selrect.center();
         center = transform.map_point(center);
 
-        let bounds = self.bounds().transform(transform);
+        let bounds = self.local_bounds().transform(transform);
         self.transform = bounds.transform_matrix().unwrap_or_default();
 
         let width = bounds.width();
@@ -2077,6 +2124,19 @@ impl Shape {
         Vec::new()
     }
 
+    /// True when the shape is not rotated, scaled, flipped or skewed on
+    /// the page. Inside a board that turns, the shape transform and the
+    /// board matrix together give the answer, with room for the float
+    /// error of their product.
+    fn is_upright_on_page(&self) -> bool {
+        match self.board_matrix() {
+            Some(board_matrix) if !board_matrix.is_translate() => {
+                math::is_move_only_matrix(&Matrix::concat(&board_matrix, &self.transform))
+            }
+            _ => self.transform.is_identity(),
+        }
+    }
+
     /// Determines if this frame or group can be flattened (doesn't affect children visually)
     /// A container can be flattened if it has no visual effects that affect its children
     /// and doesn't render its own content (no fills/strokes)
@@ -2092,7 +2152,7 @@ impl Shape {
             return false;
         }
 
-        if !self.transform.is_identity() {
+        if !self.is_upright_on_page() {
             return false;
         }
 
@@ -2365,7 +2425,7 @@ impl Shape {
             return !self.descendants_have_drop_shadows(tree);
         }
 
-        self.descendants_contained_for_frame_shadow(tree, self.selrect())
+        self.descendants_contained_for_frame_shadow(tree, self.page_selrect())
     }
 
     /// When true, the container's own fill shadow mask is enough and descendant
@@ -2374,7 +2434,7 @@ impl Shape {
     pub fn container_fill_covers_shadow_descendants(&self, tree: ShapesPoolRef) -> bool {
         self.is_filled_frame()
             && !self.has_only_image_fills()
-            && self.descendants_contained_for_frame_shadow(tree, self.selrect())
+            && self.descendants_contained_for_frame_shadow(tree, self.page_selrect())
     }
 
     fn is_filled_frame(&self) -> bool {
