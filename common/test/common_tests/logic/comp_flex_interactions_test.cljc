@@ -370,10 +370,12 @@
   [file labels]
   (let [page-id (:id (thf/current-page file))
         ids     (mapv thi/id labels)]
-    (update-in file [:data :pages-index page-id :objects]
-               (fn [objects]
-                 (apply array-map (concat (mapcat #(vector % (get objects %)) ids)
-                                          (mapcat identity (apply dissoc objects ids))))))))
+    (-> file
+        (update-in [:data :pages-index page-id :objects]
+                   (fn [objects]
+                     (apply array-map (concat (mapcat #(vector % (get objects %)) ids)
+                                              (mapcat identity (apply dissoc objects ids))))))
+        (thf/reread-data))))
 
 (t/deftest test-sync-places-swapped-child-where-main-slot-occupant-is
   (let [;; ==== Setup
