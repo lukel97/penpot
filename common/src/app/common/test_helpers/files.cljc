@@ -8,7 +8,9 @@
   (:require
    [app.common.data :as d]
    [app.common.features :as ffeat]
+   [app.common.files.board-space :as cfbs]
    [app.common.files.changes :as cfc]
+   [app.common.files.page-view :as cfpv]
    [app.common.files.validate :as cfv]
    [app.common.pprint :refer [pprint]]
    [app.common.test-helpers.ids-map :as thi]
@@ -20,6 +22,27 @@
    [cuerdas.core :as str]))
 
 ;; ----- Files
+
+(def ^:dynamic *board-space*
+  "When true, the files these helpers make store their data in board
+  space (see `app.common.files.board-space`) and the helpers hand them
+  out read through page views (see `app.common.files.page-view`), as
+  the workspace reads them: tests see page geometry, and the changes
+  they build are written in board space."
+  false)
+
+(defn- board-space-view?
+  "True when `data` is a page view of board-space data."
+  [data]
+  (not (identical? data (cfpv/stored-data data))))
+
+(defn- process-changes
+  "Applies `changes` to `data` as stored: a page view gets them on its
+  board-space data and is read through a page view again."
+  [data changes]
+  (if (board-space-view? data)
+    (cfpv/page-data (cfc/process-changes (cfpv/stored-data data) changes true))
+    (cfc/process-changes data changes true)))
 
 (defn sample-file
   [label & {:keys [page-label name view-only?] :as params}]
@@ -47,14 +70,23 @@
                  (ctpl/pages-seq)
                  (first))]
 
-    (with-meta file
+    (with-meta (cond-> file
+                 *board-space*
+                 (update :data (comp cfpv/page-data cfbs/data->board-space)))
       {:current-page-id (:id page)})))
+
+(defn reread-data
+  "`file` after a test wrote page-space shapes into its data by hand:
+  in board space the data is stored again and read through page views.
+  Page-space files stay as they are."
+  [file]
+  (update file :data (comp cfpv/page-data cfpv/stored-data)))
 
 (defn validate-file!
   ([file] (validate-file! file {}))
   ([file libraries]
    (try
-     (cfv/validate-file-schema! file)
+     (cfv/validate-file-schema! (update file :data cfpv/stored-data))
      (cfv/validate-file! file libraries)
      file
      (catch #?(:clj Exception :cljs :default) e
@@ -64,14 +96,14 @@
 
 (defn apply-changes
   [file changes & {:keys [validate?] :or {validate? true}}]
-  (let [file' (ctf/update-file-data file #(cfc/process-changes % (:redo-changes changes) true))]
+  (let [file' (ctf/update-file-data file #(process-changes % (:redo-changes changes)))]
     (when validate?
       (validate-file! file'))
     file'))
 
 (defn apply-undo-changes
   [file changes]
-  (let [file' (ctf/update-file-data file #(cfc/process-changes % (:undo-changes changes) true))]
+  (let [file' (ctf/update-file-data file #(process-changes % (:undo-changes changes)))]
     (validate-file! file')
     file'))
 
@@ -85,7 +117,13 @@
   [file label & {:keys [] :as params}]
   (let [page (sample-page label params)]
     (-> file
-        (ctf/update-file-data #(ctpl/add-page % page))
+        (ctf/update-file-data
+         (fn [data]
+           (cond-> (ctpl/add-page data page)
+             ;; The new page is stored in board space too, and read
+             ;; through a page view as the others
+             (board-space-view? data)
+             (-> (cfpv/stored-data) (cfpv/page-data)))))
         (vary-meta assoc :current-page-id (:id page)))))
 
 (defn get-page
