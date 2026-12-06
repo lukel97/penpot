@@ -9,6 +9,7 @@
    [app.common.data :as d]
    [app.common.features :as ffeat]
    [app.common.files.changes :as cfc]
+   [app.common.files.page-view :as cfpv]
    [app.common.files.validate :as cfv]
    [app.common.pprint :refer [pprint]]
    [app.common.test-helpers.ids-map :as thi]
@@ -20,6 +21,19 @@
    [cuerdas.core :as str]))
 
 ;; ----- Files
+
+(defn- board-space-view?
+  "True when `data` is a page view of board-space data."
+  [data]
+  (not (identical? data (cfpv/stored-data data))))
+
+(defn- process-changes
+  "Applies `changes` to `data` as stored: a page view gets them on its
+  board-space data and is read through a page view again."
+  [data changes]
+  (if (board-space-view? data)
+    (cfpv/page-data (cfc/process-changes (cfpv/stored-data data) changes true))
+    (cfc/process-changes data changes true)))
 
 (defn sample-file
   [label & {:keys [page-label name view-only?] :as params}]
@@ -64,14 +78,14 @@
 
 (defn apply-changes
   [file changes & {:keys [validate?] :or {validate? true}}]
-  (let [file' (ctf/update-file-data file #(cfc/process-changes % (:redo-changes changes) true))]
+  (let [file' (ctf/update-file-data file #(process-changes % (:redo-changes changes)))]
     (when validate?
       (validate-file! file'))
     file'))
 
 (defn apply-undo-changes
   [file changes]
-  (let [file' (ctf/update-file-data file #(cfc/process-changes % (:undo-changes changes) true))]
+  (let [file' (ctf/update-file-data file #(process-changes % (:undo-changes changes)))]
     (validate-file! file')
     file'))
 

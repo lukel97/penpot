@@ -240,7 +240,7 @@
   (let [angle (mod angle 360)]
     (if (mth/close? angle 360 1e-9) 0 angle)))
 
-(defn- plain-group?
+(defn plain-group?
   "True for a group that masks nothing. Page space clears its flips each
   time it regenerates it from its contents, whatever turns them, so its
   flips are the same in every space."

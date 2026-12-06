@@ -544,6 +544,22 @@
     (t/is (points-close? (get page-objects rect-id)
                          (cfbs/shape->page-space objects' (get objects' rect-id))))))
 
+(t/deftest world-after-gives-the-space-a-shape-lands-in
+  ;; Squashing a shape gives a transform with no inverse, so `W'` cannot
+  ;; come from the shape's own entry: it comes from its frames
+  (let [page-objects (page-space-objects)
+        objects      (cfbs/objects->board-space page-objects)
+        nested       (get page-objects (:nested ids))
+        turn         (gmt/rotate-matrix 15 (gsh/shape->center nested))
+        rect-id      (:in-nested ids)
+        squash       (gmt/scale-matrix (gpt/point 0 0) (first (:points (get page-objects rect-id))))
+        before       (gbs/get-shape-world-matrix objects (get objects rect-id))
+        still        (cfbs/world-after-fn objects {rect-id squash})
+        turned       (cfbs/world-after-fn objects {(:nested ids) turn rect-id turn})]
+    (t/is (gmt/close? before (still rect-id)) "the rect's board stays where it was")
+    (t/is (gmt/close? (gmt/multiply turn before) (turned rect-id)) "the rect's board turns with the gesture")
+    (t/is (nil? ((cfbs/world-after-fn objects {}) (:other ids))) "a shape on the root has the identity")))
+
 (t/deftest frame-member-ids-stop-at-nested-boards
   (let [objects (page-space-objects)]
     (t/is (= #{(:in-board ids) (:nested ids)}

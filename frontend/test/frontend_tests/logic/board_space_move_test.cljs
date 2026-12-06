@@ -10,7 +10,9 @@
    only."
   (:require
    [app.common.files.board-space :as cfbs]
+   [app.common.geom.matrix :as gmt]
    [app.common.geom.point :as gpt]
+   [app.common.geom.shapes :as gsh]
    [app.common.math :as mth]
    [app.common.test-helpers.compositions :as ctho]
    [app.common.test-helpers.files :as cthf]
@@ -180,3 +182,51 @@
        (fn [new-state]
          (let [file' (ths/get-file-from-state new-state)]
            (t/is (mth/close? 30 (:rotation (cths/get-shape file' :rect2))))))))))
+
+(defn- turned-board-space-file
+  "`board-space-file` with its board turned `angle` degrees around its
+  centre: its contents follow it as stored."
+  [angle]
+  (let [file     (board-space-file)
+        page-id  (cthf/current-page-id file)
+        board-id (cthi/id :board)]
+    (update-in file [:data :pages-index page-id :objects board-id]
+               (fn [board]
+                 (gsh/transform-shape board (ctm/rotation-modifiers board (gsh/shape->center board) angle))))))
+
+(defn- page-view-shape
+  "The page view of the shape `label` of board-space `file`."
+  [file label]
+  (let [page-id (cthf/current-page-id file)
+        objects (get-in file [:data :pages-index page-id :objects])]
+    (get (cfbs/objects->page-space objects) (cthi/id label))))
+
+(t/deftest squashing-a-shape-in-a-turned-board-keeps-its-turn
+  ;; A text that measures 0 by 0 is resized by a scale of 0, whose
+  ;; matrix has no inverse. Page space keeps the transform the shape
+  ;; had when its points give none, so the page view stays turned with
+  ;; the board
+  (t/async
+    done
+    (let [file       (turned-board-space-file 30)
+          store      (ths/setup-store file)
+          rect       (page-view-shape file :rect1)
+          modif-tree (dwm/create-modif-tree [(:id rect)]
+                                            (ctm/resize-modifiers (gpt/point 0 0)
+                                                                  (first (:points rect))
+                                                                  (:transform rect)
+                                                                  (:transform-inverse rect)))
+          events     [(dwm/apply-wasm-modifiers modif-tree)]]
+      (t/is (mth/close? 30 (:rotation rect) 1e-6) "the rect starts turned with its board")
+      (ths/run-store
+       store done events
+       (fn [new-state]
+         (let [file'  (ths/get-file-from-state new-state)
+               rect'  (page-view-shape file' :rect1)
+               turned (gmt/rotate-matrix 30)]
+           (t/is (mth/close? 30 (:rotation rect') 1e-6) (pr-str (:rotation rect')))
+           (t/is (and (mth/close? (:a turned) (:a (:transform rect')) 1e-6)
+                      (mth/close? (:b turned) (:b (:transform rect')) 1e-6)
+                      (mth/close? (:c turned) (:c (:transform rect')) 1e-6)
+                      (mth/close? (:d turned) (:d (:transform rect')) 1e-6))
+                 (pr-str (:transform rect')))))))))

@@ -78,6 +78,7 @@
    [frontend-tests.helpers-shapes-test]
    [frontend-tests.helpers.async-test]
    [frontend-tests.logic.board-space-file-data-test]
+   [frontend-tests.logic.board-space-gesture-test]
    [frontend-tests.logic.board-space-move-test]
    [frontend-tests.logic.bool-move-test]
    [frontend-tests.logic.comp-remove-swap-slots-test]
@@ -352,6 +353,7 @@
    'frontend-tests.helpers-shapes-test
    'frontend-tests.helpers.async-test
    'frontend-tests.logic.board-space-file-data-test
+   'frontend-tests.logic.board-space-gesture-test
    'frontend-tests.logic.board-space-move-test
    'frontend-tests.logic.bool-move-test
    'frontend-tests.logic.comp-remove-swap-slots-test

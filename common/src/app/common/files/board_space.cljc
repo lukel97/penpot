@@ -604,15 +604,14 @@
            (mth/close? 0 (dm/get-prop mtx :e) 1e-6)
            (mth/close? 0 (dm/get-prop mtx :f) 1e-6))))
 
-(defn page-transforms->board
-  "Converts the page-space `transforms` of a gesture, a map from shape id
-  to matrix, to the space each shape is stored in, in board-space
-  `objects`: `W'⁻¹ · M · W`, with `W` and `W'` the world matrices of the
-  shape's frame before and after the gesture. Shapes that only follow
-  their board are left out, so a moved board writes itself only, and
-  shapes missing from `transforms` follow their board too: a shape that
-  stays on the page while its board's space changes needs an entry,
-  even the identity."
+(defn- gesture-spaces
+  "For a gesture with the page-space `transforms` on board-space
+  `objects`, two functions that share their caches: the transform of a
+  shape id in the space it is stored in, `W'⁻¹ · M · W` (nil when
+  `transforms` has none), and the world matrix `W'` of the space a
+  shape id is stored in once the gesture is done (nil for the
+  identity). `W` and `W'` are the world matrices of the shape's frame
+  before and after the gesture."
   [objects transforms]
   (let [old-cache (volatile! {})
         new-cache (volatile! {})
@@ -650,10 +649,33 @@
                   (gbs/multiply (new-world-inverse frame-id)
                                 (gbs/multiply mtx (gbs/get-frame-world-matrix objects frame-id old-cache))))))]
 
-      (reduce-kv (fn [result id _]
-                   (let [mtx (to-board id)]
-                     (if (follower-matrix? mtx)
-                       result
-                       (assoc result id mtx))))
-                 {}
-                 transforms))))
+      [to-board
+       (fn [id]
+         (new-world (frame-of id)))])))
+
+(defn world-after-fn
+  "For a gesture with the page-space `transforms` on board-space
+  `objects`: a function from a shape id to the world matrix of the
+  space the shape is stored in once the gesture is done, nil for the
+  identity. It is the `W'` of `page-transforms->board`."
+  [objects transforms]
+  (nth (gesture-spaces objects transforms) 1))
+
+(defn page-transforms->board
+  "Converts the page-space `transforms` of a gesture, a map from shape id
+  to matrix, to the space each shape is stored in, in board-space
+  `objects`: `W'⁻¹ · M · W`, with `W` and `W'` the world matrices of the
+  shape's frame before and after the gesture. Shapes that only follow
+  their board are left out, so a moved board writes itself only, and
+  shapes missing from `transforms` follow their board too: a shape that
+  stays on the page while its board's space changes needs an entry,
+  even the identity."
+  [objects transforms]
+  (let [to-board (nth (gesture-spaces objects transforms) 0)]
+    (reduce-kv (fn [result id _]
+                 (let [mtx (to-board id)]
+                   (if (follower-matrix? mtx)
+                     result
+                     (assoc result id mtx))))
+               {}
+               transforms)))

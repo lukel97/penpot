@@ -836,23 +836,359 @@
 (defn propagate-structure-modifiers
   "Gives the children of each shape in `modif-tree` its child structure
   modifiers, down the tree. It reads only the tree and the board types
-  of `objects`, so they may be in either space."
-  [modif-tree objects board-space?]
-  (loop [pending    (into [] (keys modif-tree))
-         modif-tree modif-tree]
-    (if-let [next (first pending)]
-      (let [pending   (rest pending)
-            modifiers (get-in modif-tree [next :modifiers])
-            parent    (get objects next)
-            children  (when (ctm/has-structure-child? modifiers)
-                        (child-structure-modifiers modifiers parent board-space?))]
-        (if (ctm/has-structure-child? children)
-          (recur (into pending (:shapes parent))
-                 (reduce #(update-in %1 [%2 :modifiers] ctm/add-modifiers children)
-                         modif-tree
-                         (:shapes parent)))
-          (recur pending modif-tree)))
-      modif-tree)))
+  of `objects`, so they may be in either space. With `wanted`, a set of
+  ids, it goes down into those children only."
+  ([modif-tree objects board-space?]
+   (propagate-structure-modifiers modif-tree objects board-space? nil))
+  ([modif-tree objects board-space? wanted]
+   (loop [pending    (into [] (keys modif-tree))
+          modif-tree modif-tree]
+     (if-let [next (first pending)]
+       (let [pending   (rest pending)
+             modifiers (get-in modif-tree [next :modifiers])
+             parent    (get objects next)
+             children  (when (ctm/has-structure-child? modifiers)
+                         (child-structure-modifiers modifiers parent board-space?))]
+         (if (ctm/has-structure-child? children)
+           (let [ids (cond->> (:shapes parent)
+                       (some? wanted) (filterv wanted))]
+             (recur (into pending ids)
+                    (reduce #(update-in %1 [%2 :modifiers] ctm/add-modifiers children)
+                            modif-tree
+                            ids)))
+           (recur pending modif-tree)))
+       modif-tree))))
+
+(defn- get-resize-ids
+  "The ids of a translation whose parents need a resize: those that do
+  not move with their parent."
+  [objects ids transforms]
+  (into []
+        (remove (fn [id]
+                  (let [parent-id (dm/get-in objects [id :parent-id])]
+                    (and (contains? ids parent-id)
+                         (= (get transforms id)
+                            (get transforms parent-id))))))
+        ids))
+
+(defn- get-page-resize-ids
+  "For a gesture dropped on board-space `objects` that is not a
+  translation, the ids whose parents page space resizes: each shape it
+  writes on the page, the contents of a board that follow the board
+  included. A group or bool among those parents takes the box of its
+  contents, even when it kept another one, as the svg group of an
+  imported icon does, so board space resizes them too, in their own
+  space. The same set page space builds, so they are resized in the
+  same order: `modif-tree` comes before propagation and
+  `page-transforms` are the page-space transforms of the gesture."
+  [modif-tree objects page-transforms]
+  (into (set (keys (propagate-structure-modifiers modif-tree objects false)))
+        xf:without-uuid-zero
+        (keys page-transforms)))
+
+(defn- get-page-modif-tree
+  "`modif-tree`, a gesture's modifiers before propagation, propagated as
+  page space does it, down to the shapes `ids` only: page space turns
+  and flips the labels of a board's contents with the board, where
+  board space leaves them alone. The tree of `objects` reads the same in
+  both spaces."
+  [modif-tree objects ids]
+  (let [wanted (into #{} (mapcat #(cons % (cfh/get-parent-ids objects %))) ids)]
+    (propagate-structure-modifiers modif-tree objects false wanted)))
+
+(defn- world-after
+  "The world matrix `W'` of the space the shape `id` is stored in once a
+  gesture on board-space data is done, from `world`, the one before,
+  `page`, the shape's page-space transform, and `transforms`, the
+  gesture's board-space transforms. Each of those holds
+  `W'⁻¹ · page · W`, so `W' = page · W · transforms⁻¹`, and a shape with
+  no entry follows its board: `W' = page · W`. A transform with no
+  inverse, as the scale of 0 that resizes a text measured 0 by 0, gives
+  no `W'` that way: it then comes from the frames, through
+  `frame-world`, a delay of `cfbs/world-after-fn`."
+  [id world page transforms frame-world]
+  (let [mtx     (get transforms id)
+        inverse (some-> mtx gmt/inverse)]
+    (if (and (some? mtx) (nil? inverse))
+      (@frame-world id)
+      (gbs/multiply (gbs/multiply page world) inverse))))
+
+(defn- page-labels-fn
+  "For a gesture dropped on board-space data, a function of a shape the
+  gesture writes, as the stored transform leaves it: the shape with the
+  labels page space gives it (see `gbs/with-page-labels`). `objects` are
+  the stored objects before the gesture, `page-tree` the gesture's
+  modifiers as page space propagates them, `page-transforms` the
+  page-space transforms of the gesture and `transforms` the same in
+  board space. A shape that follows its board can still get an entry
+  in `transforms`, when render-wasm's float32 transform moves it by a
+  hair, so its labels need the board's turn.
+
+  A shape that follows its board, and so has no entry in `transforms`,
+  takes them only when its page view labels it otherwise (see
+  `gbs/with-follower-page-labels`). A plain group that holds shapes has
+  no flips then: page space regenerates it, which clears them. Page
+  space labels each shape from its page points and labels before the
+  gesture (`gbs/page-label-shape`). The function keeps what it gives
+  for each shape, so a shape it labels twice costs one computation."
+  [objects page-tree page-transforms transforms]
+  (let [cache       (js/Map.)
+        worlds      (volatile! {})
+        frame-world (delay (cfbs/world-after-fn objects page-transforms))
+        label       (fn [shape]
+                      (let [id        (dm/get-prop shape :id)
+                            stored    (get objects id)
+                            world     (gbs/get-shape-world-matrix objects stored worlds)
+                            page      (get page-transforms id)
+                            follower? (not (contains? transforms id))
+                            world'    (world-after id world page transforms frame-world)]
+                        (if (and (gbs/translation-only? world) (gbs/translation-only? world'))
+                          shape
+                          (let [page-shape (-> (gbs/page-label-shape stored world)
+                                               (gsh/apply-transform-labels page)
+                                               (ctm/apply-structure-modifiers (dm/get-in page-tree [id :modifiers])))]
+                            (if follower?
+                              (gbs/with-follower-page-labels shape
+                                (cond-> page-shape
+                                  (and (gbs/plain-group? shape) (seq (:shapes shape)))
+                                  (assoc :flip-x false :flip-y false))
+                                world')
+                              (gbs/with-page-labels shape page-shape world'))))))]
+    (fn [shape]
+      (let [id     (dm/get-prop shape :id)
+            cached (.get cache id)]
+        (if (and (some? cached) (identical? shape (aget cached 0)))
+          (aget cached 1)
+          (let [result (label shape)]
+            (.set cache id #js [shape result])
+            result))))))
+
+(defn- page-transform-fn
+  "For a gesture dropped on board-space data that turns, flips or
+  resizes, a function of a shape the gesture writes or that follows its
+  board, as the stored transform leaves it: the shape with the
+  `:transform` page space gives it (see `gbs/with-page-transform`).
+  Page space derives it from the shape's points each time a gesture
+  turns or flips the shape (`gsh/apply-transform`). Board space keeps
+  the stored one for a shape that follows its board, or that
+  render-wasm's float32 transform moves by a hair: the two part when
+  the points do not follow the transform, as for a path or a bool with
+  flips once edited or rebuilt (`path/update-geometry`), or a masked
+  group, whose points are its mask's. Such a shape also takes the box
+  page space gives it, sized by the lengths of its sides on the page
+  (see `gbs/with-page-box`): in a board resized along axes that are not
+  its own they differ from the lengths in the board. `objects` are the
+  stored objects before the gesture, `page-transforms` the page-space
+  transforms of the gesture and `transforms` the same in board space.
+  A check with nothing allocated clears most shapes
+  (`gbs/page-transform-derived?`). The function keeps what it gives
+  for a shape it changes."
+  [objects page-transforms transforms]
+  (let [cache       (js/Map.)
+        worlds      (volatile! {})
+        frame-world (delay (cfbs/world-after-fn objects page-transforms))
+        compute     (fn [shape]
+                      (let [id   (dm/get-prop shape :id)
+                            page (get page-transforms id)]
+                        (if (or (nil? page) ^boolean (gmt/move? page))
+                          shape
+                          ;; The gesture keeps the board of the shape
+                          (let [world  (gbs/get-shape-world-matrix objects shape worlds)
+                                world' (world-after id world page transforms frame-world)]
+                            (if (or (and (gbs/translation-only? world) (gbs/translation-only? world'))
+                                    (gbs/page-transform-derived? shape world'))
+                              shape
+                              (-> shape
+                                  (gbs/with-page-transform
+                                    (-> (gbs/page-transform-shape (get objects id) world)
+                                        (gsh/apply-transform-matrices page))
+                                    world')
+                                  (gbs/with-page-box world')))))))]
+    (fn [shape]
+      (let [id     (dm/get-prop shape :id)
+            cached (.get cache id)]
+        (if (and (some? cached) (identical? shape (aget cached 0)))
+          (aget cached 1)
+          (let [result (compute shape)]
+            (when-not (identical? shape result)
+              (.set cache id #js [shape result]))
+            result))))))
+
+(defn- get-transform-ids
+  "For a gesture dropped on board-space `objects` that is not a
+  translation: the ids of `followers` (see `get-follower-ids`) whose
+  page view parts from the transform page space gives them, and that
+  take it (see `page-transform-fn`, of which `page-transform` is one)."
+  [objects followers page-transform]
+  (into #{}
+        (filter (fn [id]
+                  (let [shape (get objects id)]
+                    (not (identical? shape (page-transform shape))))))
+        followers))
+
+(defn- get-space-rebases
+  "For a gesture dropped on board-space `objects` that turns, flips or
+  resizes: the boards among `ids` whose space changes when they take
+  the transform page space gives them (see `page-transform-fn`, of
+  which `page-transform` is one), each with the matrix that keeps the
+  shapes stored in that space where the gesture puts them on the page
+  (see `gbs/space-rebase`). The gesture's board-space transforms put
+  those shapes in the space each board has once `transform-shape`
+  moves it. Page space keeps the transform a board had when its points
+  give none, as for a board of 0.01 by 0.01 with no width, and takes
+  the one it derives as the identity when it is that close, while it
+  turns or flips the board's contents on their own.
+
+  A board stored in the space of another one among them takes that
+  board's rebase too, so the boards go outermost first: the box of a
+  board with no width keeps its offset from its points along the axes
+  of its space, so that rebase moves its space other than its points.
+
+  Each board maps to `:matrix`, its rebase, and `:world`, the world
+  matrix of its space as the board-space transforms leave it, before
+  the rebase, so the shapes in it keep the labels of their page view
+  (see `gbs/rebase-shape`). `page-transforms` and `transforms` are the
+  gesture's transforms in page and board space."
+  [objects ids transform-shape page-transform page-transforms transforms]
+  (let [worlds      (volatile! {})
+        frame-world (delay (cfbs/world-after-fn objects page-transforms))]
+    (->> ids
+         (filter #(and (not= % uuid/zero) (cfh/frame-shape? (get objects %))))
+         (sort-by #(count (cfh/get-parent-ids objects %)))
+         (reduce (fn [result id]
+                   (let [shape   (get objects id)
+                         written (transform-shape shape)
+                         rebase  (gbs/space-rebase written (page-transform written)
+                                                   (dm/get-in result [(dm/get-prop shape :frame-id) :matrix]))]
+                     (if (nil? rebase)
+                       result
+                       (let [world  (gbs/get-shape-world-matrix objects shape worlds)
+                             world' (world-after id world (get page-transforms id) transforms frame-world)]
+                         (assoc result id {:matrix rebase
+                                           :world  (gbs/multiply world' (gbs/space-matrix written))})))))
+                 {}))))
+
+(defn- get-follower-ids
+  "For a gesture dropped on board-space `objects`: the shapes that
+  follow their board, so `transforms`, the gesture's board-space
+  transforms, leave them out, while `page-transforms`, its page-space
+  transforms, turn, flip or resize them on the page. Page space labels
+  them on its own (see `gbs/with-follower-page-labels`), which their
+  page view can part from."
+  [objects page-transforms transforms]
+  (into []
+        (filter (fn [id]
+                  (and (not (contains? transforms id))
+                       (contains? objects id)
+                       (not (gbs/translation-only? (get page-transforms id))))))
+        (keys page-transforms)))
+
+(defn- turned-sides
+  "The sides of `shape`, stored in the space whose world matrix is
+  `world`, that page space turns over when `mtx` transforms it on the
+  page: 1 for its x side, 2 for its y side, 3 for both and 0 for none,
+  as `gsh/apply-transform-labels` reads them from its page points."
+  [shape world mtx]
+  (let [labeled (gsh/apply-transform-labels {:points (gbs/page-points shape world)} mtx)]
+    (+ (if (true? (:flip-x labeled)) 1 0)
+       (if (true? (:flip-y labeled)) 2 0))))
+
+(defn- same-linear?
+  "True when the linear parts of `m1` and `m2` part by less than the
+  rounding of composing board matrices: the translation of a gesture
+  changes no label."
+  [m1 m2]
+  (and (mth/close? (dm/get-prop m1 :a) (dm/get-prop m2 :a) 1e-9)
+       (mth/close? (dm/get-prop m1 :b) (dm/get-prop m2 :b) 1e-9)
+       (mth/close? (dm/get-prop m1 :c) (dm/get-prop m2 :c) 1e-9)
+       (mth/close? (dm/get-prop m1 :d) (dm/get-prop m2 :d) 1e-9)))
+
+(defn- get-label-ids
+  "For a gesture dropped on board-space `objects` that is not a
+  translation: the ids of `followers` (see `get-follower-ids`) whose
+  page view parts from the labels page space gives them, and that take
+  those labels (see `gbs/with-follower-page-labels`). `modif-tree` holds
+  the gesture's modifiers before propagation, `page-transforms` and
+  `transforms` its transforms in page and board space.
+
+  Page space toggles the flip of each side of a shape that the gesture
+  turns over on the page, as it reads it from the shape's points,
+  negates the rotation when one side turns over, and adds the turn of
+  the gesture. Shapes with the same parent and page transform that turn
+  over the same sides share the space and the turn, so they part from
+  their page view alike, whatever their labels: the function labels one
+  of each such set, and the others only when it parts. A plain group,
+  whose page view keeps its flips, and a shape with modifiers of its
+  own are labelled each. A gesture that parts no shape labels a few."
+  [objects modif-tree page-transforms transforms followers]
+  (let [worlds (volatile! {})
+
+        ;; Sets of shapes, from [parent-id sides] to [mtx ids], and the
+        ;; shapes labelled each
+        [sets singles]
+        (loop [ids     (seq followers)
+               sets    (transient {})
+               singles (transient [])]
+          (if-let [id (first ids)]
+            (let [shape (get objects id)
+                  mtx   (get page-transforms id)]
+              (if (or (gbs/plain-group? shape) (contains? modif-tree id))
+                (recur (next ids) sets (conj! singles id))
+                (let [world (gbs/get-shape-world-matrix objects shape worlds)
+                      key   [(dm/get-prop shape :parent-id) (turned-sides shape world mtx)]
+                      entry (get sets key)]
+                  (cond
+                    (nil? entry)
+                    (recur (next ids) (assoc! sets key [mtx [id]]) singles)
+
+                    (same-linear? mtx (nth entry 0))
+                    (recur (next ids) (assoc! sets key (update entry 1 conj id)) singles)
+
+                    :else
+                    (recur (next ids) sets (conj! singles id))))))
+            [(persistent! sets) (persistent! singles)]))
+
+        sets      (update-vals sets #(nth % 1))
+        labelled  (into singles (map #(nth (val %) 0)) sets)
+        page-tree (get-page-modif-tree modif-tree objects labelled)
+        label     (page-labels-fn objects page-tree page-transforms transforms)
+        parts?    (fn [id]
+                    (let [shape (get objects id)]
+                      (not (identical? shape (label shape)))))]
+    (-> #{}
+        (into (filter parts?) singles)
+        (into (comp (map val)
+                    (filter #(parts? (nth % 0)))
+                    cat)
+              sets))))
+
+(defn- get-page-touched
+  "For a gesture dropped on board-space data that turns, flips or
+  resizes: the `:touched` page space gives each of the copies `ids`, a
+  map from id to the value. Board space would decide it on the values
+  each copy stores, which do not change for a copy that follows its
+  board and turn the other way in a flipped board, so the commit takes
+  page space's decision for each copy the gesture moves on the page.
+  `page-tree` holds the gesture's modifiers as page space propagates
+  them."
+  [page-objects page-tree page-transforms ids]
+  (let [transform   (cached-transform page-transforms)
+        ignore-tree (calculate-ignore-tree-wasm page-transforms page-objects transform nil)]
+    (reduce (fn [result id]
+              (let [shape (get page-objects id)
+                    moved (-> (transform shape)
+                              (ctm/apply-structure-modifiers (dm/get-in page-tree [id :modifiers])))]
+                (assoc result id
+                       (:touched (reduce (fn [shape attr]
+                                           (let [value (get moved attr)]
+                                             (if (= value (get shape attr))
+                                               shape
+                                               (ctn/set-shape-attr shape attr value
+                                                                   :ignore-geometry (get ignore-tree id)))))
+                                         shape
+                                         transform-attrs)))))
+            {}
+            ids)))
 
 #_:clj-kondo/ignore
 (defn apply-wasm-modifiers
@@ -967,6 +1303,71 @@
                 (calculate-ignore-tree-wasm transforms objects transform-shape
                                             {:members-only board-space?})
 
+                ;; Board space, when the gesture turns, flips or resizes:
+                ;; labels and touched flags as page space sets them
+                page-objects
+                (when (and board-space? (not translation?))
+                  (dsh/lookup-page-objects state))
+
+                copy-ids
+                (when (some? page-objects)
+                  (into [] (filter #(ctk/in-component-copy? (get objects %))) (keys page-transforms)))
+
+                followers
+                (when (some? page-objects)
+                  (get-follower-ids objects page-transforms transforms))
+
+                ;; The shapes that follow their board and need the labels
+                ;; page space gives them
+                label-ids
+                (if (some? page-objects)
+                  (get-label-ids objects modif-tree page-transforms transforms followers)
+                  #{})
+
+                page-tree
+                (when (some? page-objects)
+                  (get-page-modif-tree modif-tree objects (-> copy-ids
+                                                              (into (keys transforms))
+                                                              (into label-ids))))
+
+                page-labels
+                (when (some? page-objects)
+                  (page-labels-fn objects page-tree page-transforms transforms))
+
+                ;; The transform page space derives from the points of
+                ;; each shape it turns or flips
+                page-transform
+                (when (some? page-objects)
+                  (page-transform-fn objects page-transforms transforms))
+
+                ;; The shapes that follow their board and need it
+                transform-ids
+                (if (some? page-objects)
+                  (get-transform-ids objects followers page-transform)
+                  #{})
+
+                ;; The boards whose space that transform changes, and the
+                ;; shapes stored in it, which keep their place on the page
+                rebases
+                (if (some? page-objects)
+                  (get-space-rebases objects (concat (keys transforms) transform-ids)
+                                     transform-shape page-transform page-transforms transforms)
+                  {})
+
+                rebase-ids
+                (into #{} (mapcat #(cfbs/frame-member-ids objects %)) (keys rebases))
+
+                ;; A commit that ignores touched, as a layout pass, marks
+                ;; no copy in page space either
+                page-touched
+                (when (and (seq copy-ids) (not (:ignore-touched params)))
+                  (get-page-touched page-objects page-tree page-transforms copy-ids))
+
+                ;; The copies take page space's touched flags: their
+                ;; stored geometry marks nothing
+                ignore-tree
+                (reduce #(assoc %1 %2 true) ignore-tree copy-ids)
+
                 options
                 (-> params
                     (assoc :reg-objects? true)
@@ -975,31 +1376,62 @@
                     (assoc :stored-geometry board-space?)
                     ;; Attributes that can change in the transform. This
                     ;; way we don't have to check all the attributes
-                    (assoc :attrs transform-attrs))
+                    (assoc :attrs (cond-> transform-attrs
+                                    (some? page-touched)
+                                    (conj :touched :remote-synced))))
+
+                ;; Before propagation, for `get-page-resize-ids`, which
+                ;; propagates it with page-space rules
+                unpropagated-tree
+                modif-tree
 
                 modif-tree
                 (propagate-structure-modifiers modif-tree (dsh/lookup-page-objects state) board-space?)
 
                 ids
-                (into (set (keys modif-tree)) xf:without-uuid-zero (keys transforms))
+                (-> (set (keys modif-tree))
+                    (into xf:without-uuid-zero (keys transforms))
+                    (into (filter #(not= (get page-touched %) (dm/get-in objects [% :touched])))
+                          copy-ids)
+                    (into label-ids)
+                    (into transform-ids)
+                    (into rebase-ids))
 
                 options
                 (cond-> options
                   translation?
-                  (assoc :resize-ids
-                         (into []
-                               (remove (fn [id]
-                                         (let [parent-id (dm/get-in objects [id :parent-id])]
-                                           (and (contains? ids parent-id)
-                                                (= (get transforms id)
-                                                   (get transforms parent-id))))))
-                               ids)))
+                  (assoc :resize-ids (get-resize-ids objects ids transforms))
+
+                  ;; Board contents that follow their board are not
+                  ;; written, but page space regenerates the groups and
+                  ;; bools that hold them
+                  (and board-space? (not translation?))
+                  (assoc :resize-ids (into (get-page-resize-ids unpropagated-tree objects page-transforms)
+                                           ids)))
 
                 update-shape
                 (fn [shape]
-                  (-> shape
-                      (transform-shape)
-                      (ctm/apply-structure-modifiers (dm/get-in modif-tree [(dm/get-prop shape :id) :modifiers]))))
+                  (let [id        (dm/get-prop shape :id)
+                        modifiers (dm/get-in modif-tree [id :modifiers])
+                        rebase    (get rebases (dm/get-prop shape :frame-id))]
+                    (cond-> (-> shape
+                                (transform-shape)
+                                (ctm/apply-structure-modifiers modifiers))
+                      (and (some? page-transform)
+                           (or (contains? transforms id) (contains? transform-ids id)))
+                      (page-transform)
+
+                      (and (some? page-labels)
+                           (or (contains? transforms id) (contains? label-ids id)))
+                      (page-labels)
+
+                      (and (contains? page-touched id)
+                           (not= (get page-touched id) (:touched shape)))
+                      (-> (assoc :touched (get page-touched id))
+                          (dissoc :remote-synced))
+
+                      (some? rebase)
+                      (gbs/rebase-shape (:matrix rebase) (:world rebase)))))
 
                 undo-id (js/Symbol)]
 
