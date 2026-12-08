@@ -197,17 +197,22 @@
 (defn objects->page-space
   "Converts board-space `objects` to page space. A broken board that
   names itself as its frame stays as it is, as `objects->board-space`
-  leaves it."
-  [objects]
-  (let [cache (frame-cache)]
-    (update-shapes objects
-                   (fn [shape]
-                     (let [frame-id (dm/get-prop shape :frame-id)]
-                       (if (or (nil? frame-id)
-                               (= frame-id uuid/zero)
-                               (= frame-id (dm/get-prop shape :id)))
-                         shape
-                         (gbs/transform-geometry shape (frame-world objects cache frame-id 0))))))))
+  leaves it. With `all-objects`, `objects` is a part of the board-space
+  `all-objects`, such as a board's subtree: only its shapes are
+  converted, and their frame chains are read from `all-objects`, so each
+  comes out as converting all of `all-objects` gives it."
+  ([objects]
+   (objects->page-space objects objects))
+  ([objects all-objects]
+   (let [cache (frame-cache)]
+     (update-shapes objects
+                    (fn [shape]
+                      (let [frame-id (dm/get-prop shape :frame-id)]
+                        (if (or (nil? frame-id)
+                                (= frame-id uuid/zero)
+                                (= frame-id (dm/get-prop shape :id)))
+                          shape
+                          (gbs/transform-geometry shape (frame-world all-objects cache frame-id 0)))))))))
 
 (defn shape->page-space
   "Page-space version of the board-space `shape`, using the frame chain

@@ -91,6 +91,20 @@
     (t/is (every? (fn [id] (shape-close? (get objects id) (get back id)))
                   (remove #{uuid/zero} (keys objects))))))
 
+(t/deftest a-part-converts-as-the-whole-gives-it
+  ;; The nested board's subtree, converted alone with the frame chains of
+  ;; the whole, matches the same shapes of the whole converted.
+  (let [board   (cfbs/objects->board-space (page-space-objects))
+        whole   (cfbs/objects->page-space board)
+        part    (select-keys board [(:nested ids) (:in-nested ids)])
+        result  (cfbs/objects->page-space part board)]
+    (t/is (= (set (keys part)) (set (keys result))))
+    (t/is (= (get whole (:nested ids)) (get result (:nested ids))))
+    (t/is (= (get whole (:in-nested ids)) (get result (:in-nested ids))))
+    (t/testing "without the whole, the part lacks its frame chain"
+      (t/is (not= (get whole (:in-nested ids))
+                  (get (cfbs/objects->page-space part) (:in-nested ids)))))))
+
 (t/deftest board-space-leaves-root-shapes-alone
   (let [objects (page-space-objects)
         board   (cfbs/objects->board-space objects)]

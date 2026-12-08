@@ -320,6 +320,35 @@
       (doseq [id (keys before)]
         (t/is (points-close? (get before id) (get after id)))))))
 
+(t/deftest get-page-serves-page-space-of-board-space-files
+  (let [{:keys [profile-id file-id page-id board-id rect-id other-id] :as ctx}
+        (create-file :features board-features)
+        page-objects (get-objects ctx page-features)
+        get-page     (fn [params]
+                       (let [out (th/command! (merge {::th/type :get-page
+                                                      ::rpc/profile-id profile-id
+                                                      :file-id file-id
+                                                      :page-id page-id}
+                                                     params))]
+                         (t/is (nil? (:error out)))
+                         (-> out :result :objects)))]
+    (t/is (cfbs/board-space-data? (stored-data ctx)))
+    (t/testing "the whole page"
+      (let [objects (get-page {})]
+        (t/is (= (set (keys page-objects)) (set (keys objects))))
+        (doseq [id [board-id rect-id other-id]]
+          (t/is (points-close? (get page-objects id) (get objects id))))))
+    (t/testing "one board, with the frame chain of the whole page"
+      (let [objects (get-page {:object-id board-id})]
+        (t/is (= #{board-id rect-id} (set (keys objects))))
+        (t/is (points-close? (get page-objects rect-id) (get objects rect-id)))
+        (t/is (= (get (cfbs/objects->page-space (stored-objects ctx)) rect-id)
+                 (dissoc (get objects rect-id) :thumbnail)))))
+    (t/testing "the rect alone still reads its board"
+      (let [objects (get-page {:object-id rect-id})]
+        (t/is (= #{rect-id} (set (keys objects))))
+        (t/is (points-close? (get page-objects rect-id) (get objects rect-id)))))))
+
 (t/deftest exports-of-board-space-files-are-page-space
   (let [{:keys [profile file-id rect-id] :as ctx} (create-file :features board-features)
         before (get-objects ctx page-features)

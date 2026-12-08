@@ -472,10 +472,7 @@
                     (deref page)
                     page)))
 
-        ;; Renderers read page geometry
-        page  (cond-> page
-                (feat.board-space/stored? file)
-                (update :objects cfbs/objects->page-space))]
+        objects (:objects page)]
 
     (when-not perms
       (ex/raise :type :not-found
@@ -484,7 +481,12 @@
 
     (cond-> (prune-thumbnails page)
       (some? object-id)
-      (prune-objects object-id))))
+      (prune-objects object-id)
+
+      ;; Renderers read page geometry. Only the shapes served are
+      ;; converted, with the frame chains of the whole page.
+      (feat.board-space/stored? file)
+      (update :objects cfbs/objects->page-space objects))))
 
 (def schema:get-page
   [:map {:title "get-page"}
