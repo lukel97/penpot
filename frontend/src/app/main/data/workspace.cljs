@@ -25,6 +25,7 @@
    [app.common.types.component :as ctc]
    [app.common.types.components-list :as ctkl]
    [app.common.types.shape :as cts]
+   [app.common.types.shape.layout :as ctl]
    [app.common.types.tokens-lib :as ctob]
    [app.common.types.variant :as ctv]
    [app.common.uuid :as uuid]
@@ -1103,6 +1104,20 @@
         rect (gsh/shapes->rect selected-objs)]
     (map #(gal/align-to-rect % rect axis) selected-objs)))
 
+(defn- get-layout-child-ids
+  "The ids among `ids` that a layout puts back after a move: those whose
+  parent has a layout, or whose groups and bools above them sit in one.
+  Other moved shapes need no layout update: an update also lays out every
+  layout inside the shape, and a move changes none of them."
+  [objects ids]
+  (letfn [(in-layout? [id]
+            (let [parent (cfh/get-parent objects id)]
+              (cond
+                (ctl/any-layout? parent) true
+                (cfh/group-like-shape? parent) (recur (dm/get-prop parent :id))
+                :else false)))]
+    (filterv in-layout? ids)))
+
 (defn align-objects
   ([axis]
    (align-objects axis nil))
@@ -1114,17 +1129,20 @@
    (ptk/reify ::align-objects
      ptk/WatchEvent
      (watch [_ state _]
-       (let [objects  (dsh/lookup-page-objects state)
-             selected (or selected (dsh/lookup-selected state))
-             moved    (if (= 1 (count selected))
-                        (align-object-to-parent objects (first selected) axis)
-                        (align-objects-list objects selected axis))
-             undo-id (js/Symbol)]
+       (let [objects    (dsh/lookup-page-objects state)
+             selected   (or selected (dsh/lookup-selected state))
+             moved      (if (= 1 (count selected))
+                          (align-object-to-parent objects (first selected) axis)
+                          (align-objects-list objects selected axis))
+             layout-ids (get-layout-child-ids objects selected)
+             undo-id    (js/Symbol)]
          (when (can-align? selected objects)
-           (rx/of (dwu/start-undo-transaction undo-id)
-                  (dwt/position-shapes moved)
-                  (ptk/data-event :layout/update {:ids selected})
-                  (dwu/commit-undo-transaction undo-id))))))))
+           (rx/concat
+            (rx/of (dwu/start-undo-transaction undo-id)
+                   (dwt/position-shapes moved))
+            (when (seq layout-ids)
+              (rx/of (ptk/data-event :layout/update {:ids layout-ids})))
+            (rx/of (dwu/commit-undo-transaction undo-id)))))))))
 
 (defn can-distribute? [selected]
   (cond
@@ -1143,17 +1161,20 @@
    (ptk/reify ::distribute-objects
      ptk/WatchEvent
      (watch [_ state _]
-       (let [page-id   (:current-page-id state)
-             objects   (dsh/lookup-page-objects state page-id)
-             selected  (or ids (dsh/lookup-selected state))
-             moved     (-> (map #(get objects %) selected)
-                           (gal/distribute-space axis))
-             undo-id  (js/Symbol)]
+       (let [page-id    (:current-page-id state)
+             objects    (dsh/lookup-page-objects state page-id)
+             selected   (or ids (dsh/lookup-selected state))
+             moved      (-> (map #(get objects %) selected)
+                            (gal/distribute-space axis))
+             layout-ids (get-layout-child-ids objects selected)
+             undo-id    (js/Symbol)]
          (when (can-distribute? selected)
-           (rx/of (dwu/start-undo-transaction undo-id)
-                  (dwt/position-shapes moved)
-                  (ptk/data-event :layout/update {:ids selected})
-                  (dwu/commit-undo-transaction undo-id))))))))
+           (rx/concat
+            (rx/of (dwu/start-undo-transaction undo-id)
+                   (dwt/position-shapes moved))
+            (when (seq layout-ids)
+              (rx/of (ptk/data-event :layout/update {:ids layout-ids})))
+            (rx/of (dwu/commit-undo-transaction undo-id)))))))))
 
 ;; --- Shape Proportions
 
